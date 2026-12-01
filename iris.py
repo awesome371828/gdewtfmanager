@@ -805,15 +805,7 @@ async def _gdewtf_resolve_mod(query: str) -> tuple[dict[str, Any] | None, dict[s
     # complete directory and compare all known identity fields locally.
     directory = await _api("GET", "/mods")
     if directory.get("ok"):
-        entries: list[Any] = []
-        for key in ("mods", "moderators", "items", "results", "data"):
-            value = directory.get(key)
-            if isinstance(value, list):
-                entries.extend(value)
-            elif isinstance(value, dict):
-                for nested_key in ("mods", "moderators", "items", "results"):
-                    if isinstance(value.get(nested_key), list):
-                        entries.extend(value[nested_key])
+        entries = _gdewtf_extract_mods(directory)
         wanted = _gdewtf_identity_normalize(q)
         for candidate in entries:
             if isinstance(candidate, dict) and wanted in _gdewtf_profile_identity_values(candidate):
@@ -1092,15 +1084,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
         if not directory.get("ok"):
             transport_failure = directory
         else:
-            entries: list[Any] = []
-            for key in ("mods", "moderators", "items", "results", "data"):
-                value = directory.get(key)
-                if isinstance(value, list):
-                    entries.extend(value)
-                elif isinstance(value, dict):
-                    for nested_key in ("mods", "moderators", "items", "results"):
-                        if isinstance(value.get(nested_key), list):
-                            entries.extend(value[nested_key])
+            entries = _gdewtf_extract_mods(directory)
             for candidate in entries:
                 if isinstance(candidate, dict) and _gdewtf_profile_matches_telegram(candidate, user_id, username):
                     mod = candidate
@@ -1147,15 +1131,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
             request_timeout=aiohttp.ClientTimeout(total=1.5, connect=0.5, sock_read=1.0),
         )
         if directory.get("ok"):
-            entries: list[Any] = []
-            for key in ("mods", "moderators", "items", "results", "data"):
-                value = directory.get(key)
-                if isinstance(value, list):
-                    entries.extend(value)
-                elif isinstance(value, dict):
-                    for nested_key in ("mods", "moderators", "items", "results"):
-                        if isinstance(value.get(nested_key), list):
-                            entries.extend(value[nested_key])
+            entries = _gdewtf_extract_mods(directory)
             for entry in entries:
                 if isinstance(entry, dict) and _gdewtf_profile_matches_telegram(entry, user_id, username):
                     public_code = _gdewtf_public_code(entry)
