@@ -732,6 +732,46 @@ def _gdewtf_profile_identity_values(profile: dict[str, Any]) -> set[str]:
     return values
 
 
+def _gdewtf_extract_mods(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize documented/legacy /mods response envelopes and deduplicate entries."""
+    found: list[dict[str, Any]] = []
+    visited: set[int] = set()
+
+    def walk(value: Any, depth: int = 0) -> None:
+        if depth > 4 or not isinstance(value, (dict, list)):
+            return
+        marker_id = id(value)
+        if marker_id in visited:
+            return
+        visited.add(marker_id)
+        if isinstance(value, list):
+            found.extend(row for row in value if isinstance(row, dict))
+            return
+        for key in ("mods", "moderators", "items", "results", "data"):
+            nested = value.get(key)
+            if isinstance(nested, (dict, list)):
+                walk(nested, depth + 1)
+
+    walk(data)
+    unique: dict[str, dict[str, Any]] = {}
+    for row in found:
+        identity = ""
+        for fields in (
+            ("pub", "public_code", "rnd_code", "code"),
+            ("tg_id", "telegram_id", "telegram_user_id", "telegramId", "telegramUserId", "user_id"),
+            ("username", "telegram_username", "tg_username"),
+        ):
+            identity = next((str(row.get(field)).strip().casefold()
+                             for field in fields if row.get(field) not in (None, "")), "")
+            if identity:
+                break
+        if not identity:
+            identity = json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
+        previous = unique.get(identity)
+        unique[identity] = ({**previous, **row} if previous else dict(row))
+    return list(unique.values())
+
+
 async def _gdewtf_resolve_mod(query: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Resolve a target consistently by @username, Telegram ID, or RND-XXXX."""
     q = query.strip()
@@ -1461,7 +1501,7 @@ async def gdewtf_command(message: Message) -> None:
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
                 return
-            mods = [m for m in (data.get("mods") or []) if isinstance(m, dict)]
+            mods = _gdewtf_extract_mods(data)
             if action == "топ":
                 mods.sort(key=lambda m: float(m.get("rating") or 0), reverse=True)
                 rows = [
@@ -1489,16 +1529,7 @@ async def gdewtf_command(message: Message) -> None:
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
                 return
-            mods: list[dict[str, Any]] = []
-            for key in ("mods", "moderators", "items", "results", "data"):
-                value = data.get(key)
-                if isinstance(value, list):
-                    mods.extend(x for x in value if isinstance(x, dict))
-                elif isinstance(value, dict):
-                    for nested_key in ("mods", "moderators", "items", "results"):
-                        nested = value.get(nested_key)
-                        if isinstance(nested, list):
-                            mods.extend(x for x in nested if isinstance(x, dict))
+            mods = _gdewtf_extract_mods(data)
             # Deduplicate the API directory in case the response wraps the same
             # list in both "data" and "mods".
             unique_mods: dict[str, dict[str, Any]] = {}
@@ -1765,7 +1796,7 @@ async def gdewtf_command(message: Message) -> None:
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
                 return
-            mods = [m for m in (data.get("mods") or []) if isinstance(m, dict)]
+            mods = _gdewtf_extract_mods(data)
             # Compact directory: one line per moderator, remove duplicated city/role
             # labels and the redundant @username. Keep the display name clickable.
             title = f"🌐 <b>Модераторы GDE.WTF · {len(mods)}</b>\n"
@@ -2204,7 +2235,7 @@ async def gdewtf_panel_callback(callback: CallbackQuery) -> None:
             if not data.get("ok"):
                 await callback.message.edit_text("⚠️ " + _error_text(data), reply_markup=_gdewtf_panel_keyboard())
             else:
-                mods = [m for m in (data.get("mods") or []) if isinstance(m, dict)]
+                mods = _gdewtf_extract_mods(data)
                 mods.sort(key=lambda m: float(m.get("rating") or 0), reverse=True)
                 rows = [f"{i}. {_mod_line(m)} · рейтинг <b>{_clean(m.get('rating', 0))}</b>" for i, m in enumerate(mods[:15], 1)]
                 await callback.message.edit_text("🏆 <b>Рейтинг GDE.WTF</b>\n\n" + ("\n".join(rows) or "Нет данных.")[:3600], reply_markup=_gdewtf_panel_keyboard())
