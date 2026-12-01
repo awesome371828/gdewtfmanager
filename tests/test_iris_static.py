@@ -578,7 +578,8 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         start = self.source.index("async def _gdewtf_authorize(")
         end = self.source.index("@gdewtf_router.message", start)
         auth = self.source[start:end]
-        self.assertIn('timeout = aiohttp.ClientTimeout(total=0.65, connect=0.3, sock_read=0.45)', auth)
+        self.assertIn('timeout = aiohttp.ClientTimeout(total=1.25, connect=0.35, sock_read=0.9)', auth)
+        self.assertIn("allow one bounded 1.25s lookup", auth)
         self.assertIn('error in {"api_unavailable", "unauthorized", "invalid_api_response"}', auth)
         self.assertIn('if mod is None and transport_failure is None and username:', auth)
         self.assertIn('cached = _GDEWTF_ACCESS_CACHE.get(user_id)', auth)
@@ -669,7 +670,8 @@ class PearCMStaticRegressionTests(unittest.TestCase):
             '(mod.get("banned") is True or mod.get("active") is False) and not is_designated_controller',
             auth,
         )
-        self.assertIn('"POST", "/ban", body={"q": rest[0], "ban": False}', self.source)
+        self.assertIn('message, action, rest[0], "/ban", body={"q": rest[0], "ban": False}', self.source)
+        self.assertIn('request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0)', self.source)
         self.assertIn('data = await _api("POST", "/warn/clear", body={"q": q})', self.source)
 
     def test_gdewtf_ban_and_unban_skip_target_prelookup_and_use_recovery_timeout(self):
@@ -678,7 +680,9 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         resolver = self.source[start:end]
         self.assertIn('action not in {"бан", "ban", "разбан", "unban", "анбан"}', resolver)
         self.assertIn('total=4.0, connect=0.8, sock_read=3.0', self.source)
-        self.assertIn('"POST", "/ban", body={"q": rest[0], "ban": False}', self.source)
+        self.assertIn('body = {"q": rest[0], "ban": True}', self.source)
+        self.assertIn('message, action, rest[0], "/ban", body={"q": rest[0], "ban": False}', self.source)
+        self.assertIn('request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0)', self.source)
 
     def test_gdewtf_circuit_breaker_does_not_extend_open_state_on_late_failures(self):
         start = self.source.index("class _GDEWTFAPICircuitBreaker")
