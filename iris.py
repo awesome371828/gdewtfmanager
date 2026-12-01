@@ -303,6 +303,16 @@ async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
                     data = {"ok": False, "error": "invalid_api_response"}
                 if response.status >= 500:
                     _GDEWTF_API_CIRCUIT.failure()
+                    data["ok"] = False
+                    data.setdefault("error", "api_unavailable")
+                    data.setdefault("detail", "upstream_server_error")
+                elif response.status == 429:
+                    _GDEWTF_API_CIRCUIT.failure()
+                    data["ok"] = False
+                    data.setdefault("error", "rate_limited")
+                    retry_after = response.headers.get("Retry-After")
+                    if retry_after:
+                        data.setdefault("retry_after", retry_after[:40])
                 else:
                     _GDEWTF_API_CIRCUIT.success()
                 if response.status >= 400:
@@ -1127,7 +1137,6 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     rnd_response = await _api(
         "GET", "/mod", params={"q": public_code},
         request_timeout=aiohttp.ClientTimeout(total=0.8, connect=0.3, sock_read=0.5),
-        skip_cache=True,
     )
     rnd_profile = rnd_response.get("mod") if rnd_response.get("ok") and isinstance(rnd_response.get("mod"), dict) else None
     if not rnd_profile:
