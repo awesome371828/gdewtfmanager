@@ -367,6 +367,16 @@ async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
         if stale is not None:
             return stale
         return {"ok": False, "error": "api_unavailable", "detail": "client_error"}
+    except (OSError, RuntimeError, ValueError) as exc:
+        _GDEWTF_API_CIRCUIT.failure()
+        log_gdewtf.exception(
+            "GDE.WTF API request setup/transport failed (%s %s, base=%s): %s",
+            method, path, API_BASE, type(exc).__name__,
+        )
+        stale = _gdewtf_stale_read(cache_key, normalized_path) if cache_key is not None else None
+        if stale is not None:
+            return stale
+        return {"ok": False, "error": "api_unavailable", "detail": "unexpected_client_error"}
 
 
 async def _gdewtf_write(
@@ -501,11 +511,16 @@ def _error_text(data: dict[str, Any]) -> str:
         return "Не удалось подключиться к GDE.WTF (DNS/TCP/TLS). Проверь доступность домена с хоста Relax Dev."
     if err == "api_unavailable" and detail == "timeout":
         return "GDE.WTF API не ответил в отведённое время. Проверь доступность внешнего сервиса; бот продолжит обрабатывать другие команды."
+    if err == "api_unavailable" and detail == "upstream_server_error":
+        return "GDE.WTF вернул серверную ошибку. Для изменения статуса запрос мог быть принят — проверь профиль, не отправляй команду повторно."
+    if err == "rate_limited":
+        return "GDE.WTF ограничил частоту запросов. Подожди и повтори только после проверки результата предыдущего изменения."
     messages = {
         "api_key_not_configured": "Не задан секрет GDEWTF_API_KEY в окружении хоста.",
         "operation_journal_unavailable": "Не удалось надёжно записать операцию в PostgreSQL. Изменение в GDE.WTF НЕ отправлялось.",
         "duplicate_operation": "Эта операция с данного сообщения уже была отправлена или начата. Повтор заблокирован.",
         "api_unavailable": "GDE.WTF API временно недоступен или не ответил вовремя.",
+        "rate_limited": "GDE.WTF временно ограничил частоту запросов.",
         "unauthorized": "Ключ GDE.WTF отклонён. Проверь GDEWTF_API_KEY.",
         "not_found": "Модератор не найден.",
         "not_a_moderator": "Этот аккаунт не является модератором.",
