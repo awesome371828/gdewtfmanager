@@ -33,6 +33,25 @@ def ensure_reliability_schema(database: Any) -> None:
             ON public.bot_telegram_updates (status, updated_at)""",
         """DELETE FROM public.bot_telegram_updates
             WHERE status = 'done' AND updated_at < now() - interval '30 days'""",
+        """CREATE TABLE IF NOT EXISTS public.bot_gdewtf_operation_journal (
+            event_key text PRIMARY KEY,
+            chat_id bigint NOT NULL,
+            message_id bigint NOT NULL,
+            actor_id bigint NOT NULL,
+            action text NOT NULL,
+            target text NOT NULL,
+            request_payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+            status text NOT NULL DEFAULT 'started'
+                CHECK (status IN ('started', 'succeeded', 'failed', 'uncertain')),
+            last_error text,
+            created_at timestamptz NOT NULL DEFAULT now(),
+            updated_at timestamptz NOT NULL DEFAULT now()
+        )""",
+        """CREATE INDEX IF NOT EXISTS bot_gdewtf_operation_journal_status_idx
+            ON public.bot_gdewtf_operation_journal (status, updated_at)""",
+        """DELETE FROM public.bot_gdewtf_operation_journal
+            WHERE status IN ('succeeded', 'failed')
+              AND updated_at < now() - interval '90 days'""",
     )
     with database.connect() as connection:
         with connection.cursor() as cursor:
@@ -73,7 +92,7 @@ class PersistentUpdateDeduplicationMiddleware(BaseMiddleware):
 
     def _finish(self, update_id: int, status: str, error: str | None = None) -> None:
         self.database.table("bot_telegram_updates").update({
-            "status": status, "last_error": error,
+            "status": status, "last_error": error, "updated_at": "now()",
         }).eq("update_id", int(update_id)).execute()
 
     async def __call__(self, handler, event, data):
@@ -95,6 +114,41 @@ class PersistentUpdateDeduplicationMiddleware(BaseMiddleware):
             raise
         await asyncio.to_thread(self._finish, int(update_id), "done", None)
         return result
+
+
+
+def begin_gdewtf_operation(database: Any, *, event_key: str, chat_id: int,
+                           message_id: int, actor_id: int, action: str,
+                           target: str, request_payload: dict[str, Any]) -> bool:
+    """Atomically claim a Telegram-originated GDE.WTF mutation exactly once."""
+    with database.connect() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """INSERT INTO public.bot_gdewtf_operation_journal
+                   (event_key, chat_id, message_id, actor_id, action, target,
+                    request_payload, status)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, 'started')
+                   ON CONFLICT (event_key) DO NOTHING
+                   RETURNING event_key""",
+                (event_key, int(chat_id), int(message_id), int(actor_id),
+                 str(action)[:80], str(target)[:200], request_payload),
+            )
+            return cursor.fetchone() is not None
+
+
+def finish_gdewtf_operation(database: Any, event_key: str, status: str,
+                            error: str | None = None) -> None:
+    """Persist a final or ambiguous remote outcome; never schedule an automatic replay."""
+    if status not in {"succeeded", "failed", "uncertain"}:
+        raise ValueError(f"Invalid GDE.WTF operation status: {status}")
+    with database.connect() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """UPDATE public.bot_gdewtf_operation_journal
+                   SET status = %s, last_error = %s, updated_at = now()
+                   WHERE event_key = %s""",
+                (status, (str(error)[:1000] if error else None), event_key),
+            )
 
 
 def enqueue_operation(database: Any, *, event_key: str, chat_id: int,
