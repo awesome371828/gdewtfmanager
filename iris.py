@@ -1643,15 +1643,18 @@ async def gdewtf_command(message: Message) -> None:
                 }
             db_available = db is not None
             if db_available:
+                def load_audit_chat_page(table: str, offset: int) -> list[dict[str, Any]]:
+                    return (
+                        db.table(table).select("user_id,username,first_name,chat_id")
+                        .eq("chat_id", message.chat.id)
+                        .range(offset, offset + 999).execute().data or []
+                    )
+
                 for table, label in (("bot_users", "профили бота"), ("bot_activity_events", "история сообщений")):
                     try:
                         offset = 0
                         while offset < 10000:
-                            page = (
-                                db.table(table).select("user_id,username,first_name,chat_id")
-                                .eq("chat_id", message.chat.id)
-                                .range(offset, offset + 999).execute().data or []
-                            )
+                            page = await asyncio.to_thread(load_audit_chat_page, table, offset)
                             for row in page:
                                 row["_source"] = label
                                 add_known(row)
@@ -1663,7 +1666,10 @@ async def gdewtf_command(message: Message) -> None:
                 # Explicit links are stronger than username guesses. Keep them as
                 # extra evidence when the table exists in the deployed schema.
                 try:
-                    links = db_rows("bot_gdewtf_project_links", 1000, chat_id=message.chat.id)
+                    links = await asyncio.to_thread(
+                        db_rows, "bot_gdewtf_project_links", 1000,
+                        chat_id=message.chat.id,
+                    )
                     for row in links:
                         add_known({"user_id": row.get("telegram_user_id"), "username": row.get("telegram_username"), "first_name": row.get("gdewtf_pub") or "Связанный профиль", "_source": "связь GDE.WTF"})
                         uid = int(row.get("telegram_user_id") or 0)
