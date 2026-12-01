@@ -213,7 +213,7 @@ def _gdewtf_stale_read(
     return result
 
 
-async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
+async def _api_request(method: str, path: str, *, params: dict[str, Any] | None = None,
                body: dict[str, Any] | None = None,
                request_timeout: aiohttp.ClientTimeout | None = None,
                skip_cache: bool = False) -> dict[str, Any]:
@@ -377,6 +377,70 @@ async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
         if stale is not None:
             return stale
         return {"ok": False, "error": "api_unavailable", "detail": "unexpected_client_error"}
+
+
+# Coalesce concurrent identical GETs. The cache prevents repeated calls after a
+# response; this in-flight map also prevents a burst of simultaneous commands
+# from all issuing the same upstream request before the first response arrives.
+_GDEWTF_API_INFLIGHT: dict[tuple[str, str, str], asyncio.Future] = {}
+
+
+async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
+               body: dict[str, Any] | None = None,
+               request_timeout: aiohttp.ClientTimeout | None = None,
+               skip_cache: bool = False) -> dict[str, Any]:
+    normalized_path = "/" + path.lstrip("/")
+    cache_ttl = (
+        _GDEWTF_API_CACHE_TTL.get(normalized_path, 0.0)
+        if method.upper() == "GET" and not skip_cache else 0.0
+    )
+    if cache_ttl <= 0:
+        return await _api_request(
+            method, path, params=params, body=body,
+            request_timeout=request_timeout, skip_cache=skip_cache,
+        )
+
+    cache_key = _gdewtf_cache_key(normalized_path, params)
+    timeout_total = request_timeout.total if request_timeout is not None else _TIMEOUT.total
+    inflight_key = (cache_key[0], cache_key[1], str(timeout_total))
+    now = time.monotonic()
+    cached = _GDEWTF_API_CACHE.get(cache_key)
+    if cached and now - cached[0] < cache_ttl:
+        return dict(cached[1])
+
+    owner = False
+    async with _GDEWTF_API_CACHE_LOCK:
+        # Re-check under the lock: another request may have populated the cache
+        # while this coroutine was waiting to enter the critical section.
+        cached = _GDEWTF_API_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < cache_ttl:
+            return dict(cached[1])
+        future = _GDEWTF_API_INFLIGHT.get(inflight_key)
+        if future is None:
+            future = asyncio.get_running_loop().create_future()
+            _GDEWTF_API_INFLIGHT[inflight_key] = future
+            owner = True
+
+    if not owner:
+        # Shield the shared request from cancellation of an individual waiter.
+        return dict(await asyncio.shield(future))
+
+    result: dict[str, Any] | None = None
+    try:
+        result = await _api_request(
+            method, path, params=params, body=body,
+            request_timeout=request_timeout, skip_cache=skip_cache,
+        )
+        return result
+    finally:
+        async with _GDEWTF_API_CACHE_LOCK:
+            if not future.done():
+                future.set_result(dict(result or {
+                    "ok": False, "error": "api_unavailable",
+                    "detail": "shared_request_interrupted",
+                }))
+            if _GDEWTF_API_INFLIGHT.get(inflight_key) is future:
+                _GDEWTF_API_INFLIGHT.pop(inflight_key, None)
 
 
 async def _gdewtf_write(
