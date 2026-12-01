@@ -1904,7 +1904,6 @@ async def gdewtf_command(message: Message) -> None:
                     data = {"ok": True, "pub": verify_mod.get("pub") or q, "mod": verify_mod, "warns_count": after_count, "verified_after_timeout": True}
                 else:
                     await _gdewtf_mark_operation(message, action, "uncertain", "warn_timeout_not_confirmed_by_profile_read")
-                else:
                     log_gdewtf.warning(
                         "GDE.WTF /warn timed out; warning not confirmed for q=%r "
                         "(before=%s known=%s after=%s known=%s)",
