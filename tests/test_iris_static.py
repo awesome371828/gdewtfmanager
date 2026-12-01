@@ -825,5 +825,31 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn('"p95_ms"', reliability)
         self.assertIn('"max_ms"', reliability)
 
+
+    def test_moderator_audit_compares_panel_and_telegram_chat_both_ways(self):
+        start = self.source.index('if action in {"модеры", "сверка"}:')
+        end = self.source.index('if action in {"модераторы", "mods"}:', start)
+        audit_body = self.source[start:end]
+        self.assertIn("panel_ids", audit_body)
+        self.assertIn("bot.get_chat_member(message.chat.id, uid)", audit_body)
+        self.assertIn("ЕСТЬ В МОДЕРСКОМ ЧАТЕ, НО НЕТ В ПАНЕЛИ", audit_body)
+        self.assertIn("ЕСТЬ В ПАНЕЛИ, НО НЕТ В МОДЕРСКОМ ЧАТЕ", audit_body)
+        self.assertIn("неопределённые", audit_body)
+
+    def test_moderator_audit_database_reads_run_in_worker_threads(self):
+        start = self.source.index('if action in {"модеры", "сверка"}:')
+        end = self.source.index('if action in {"модераторы", "mods"}:', start)
+        audit_body = self.source[start:end]
+        self.assertIn("await asyncio.to_thread(load_audit_chat_page, table, offset)", audit_body)
+        self.assertIn("await asyncio.to_thread(", audit_body)
+
+    def test_controller_codes_match_the_configured_gdewtf_profiles(self):
+        start = self.source.index("_GDEWTF_CONTROLLER_CODES =")
+        end = self.source.index("_GDEWTF_CONTROLLER_TELEGRAM_IDS", start)
+        controller_config = self.source[start:end]
+        self.assertIn('"RND-LJKD"', controller_config)
+        self.assertIn('"RND-8VWA"', controller_config)
+        self.assertNotIn('"RND-8WVA"', controller_config)
+
 if __name__ == "__main__":
     unittest.main()

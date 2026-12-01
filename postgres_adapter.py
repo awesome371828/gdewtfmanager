@@ -223,23 +223,36 @@ class PostgresClient:
         if "sslmode=" in dsn:
             dsn = re.sub(r"([?&])sslmode=[^&]*&?", r"\1", dsn).rstrip("?&")
         self.dsn = dsn
-        try:
-            configured_max = int(os.getenv("POSTGRES_POOL_MAX_SIZE", "16"))
-        except ValueError:
-            configured_max = 16
+        def bounded_env_int(name: str, default: int, low: int, high: int) -> int:
+            try:
+                return max(low, min(high, int(os.getenv(name, str(default)))))
+            except (TypeError, ValueError):
+                return default
+
+        configured_max = bounded_env_int("POSTGRES_POOL_MAX_SIZE", 16, 8, 24)
+        statement_timeout_ms = bounded_env_int("POSTGRES_STATEMENT_TIMEOUT_MS", 5000, 1000, 30000)
+        lock_timeout_ms = bounded_env_int("POSTGRES_LOCK_TIMEOUT_MS", 1500, 250, 10000)
+        idle_transaction_timeout_ms = bounded_env_int(
+            "POSTGRES_IDLE_TRANSACTION_TIMEOUT_MS", 15000, 1000, 60000
+        )
         self.pool = ConnectionPool(
             conninfo=self.dsn,
-            # Keep a few warm connections ready so the first concurrent commands
-            # do not queue behind a single connection. Cap the pool to protect the
-            # small bot container while allowing parallel moderation/profile reads.
+            # Bound pool wait and SQL execution separately. This prevents a
+            # saturated pool, blocked lock, or runaway query from occupying an
+            # async worker thread indefinitely.
             min_size=3,
-            max_size=max(8, min(24, configured_max)),
+            max_size=configured_max,
             timeout=1.5,
             max_idle=300.0,
             kwargs={
                 "connect_timeout": 3,
                 "sslmode": "disable",
                 "row_factory": dict_row,
+                "options": (
+                    f"-c statement_timeout={statement_timeout_ms} "
+                    f"-c lock_timeout={lock_timeout_ms} "
+                    f"-c idle_in_transaction_session_timeout={idle_transaction_timeout_ms}"
+                ),
             },
             open=True,
             name="gdewtf-postgres",

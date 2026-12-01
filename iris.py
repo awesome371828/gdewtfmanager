@@ -48,6 +48,7 @@ from aiogram.types import (
 from postgres_adapter import PostgresClient, create_client_from_env
 from gdewtf_reliability import (
     PersistentUpdateDeduplicationMiddleware, LatencyProfiler, ensure_reliability_schema,
+    begin_gdewtf_operation, finish_gdewtf_operation,
 )
 
 try:
@@ -212,7 +213,7 @@ def _gdewtf_stale_read(
     return result
 
 
-async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
+async def _api_request(method: str, path: str, *, params: dict[str, Any] | None = None,
                body: dict[str, Any] | None = None,
                request_timeout: aiohttp.ClientTimeout | None = None,
                skip_cache: bool = False) -> dict[str, Any]:
@@ -302,6 +303,16 @@ async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
                     data = {"ok": False, "error": "invalid_api_response"}
                 if response.status >= 500:
                     _GDEWTF_API_CIRCUIT.failure()
+                    data["ok"] = False
+                    data.setdefault("error", "api_unavailable")
+                    data.setdefault("detail", "upstream_server_error")
+                elif response.status == 429:
+                    _GDEWTF_API_CIRCUIT.failure()
+                    data["ok"] = False
+                    data.setdefault("error", "rate_limited")
+                    retry_after = response.headers.get("Retry-After")
+                    if retry_after:
+                        data.setdefault("retry_after", retry_after[:40])
                 else:
                     _GDEWTF_API_CIRCUIT.success()
                 if response.status >= 400:
@@ -356,6 +367,169 @@ async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
         if stale is not None:
             return stale
         return {"ok": False, "error": "api_unavailable", "detail": "client_error"}
+    except (OSError, RuntimeError, ValueError) as exc:
+        _GDEWTF_API_CIRCUIT.failure()
+        log_gdewtf.exception(
+            "GDE.WTF API request setup/transport failed (%s %s, base=%s): %s",
+            method, path, API_BASE, type(exc).__name__,
+        )
+        stale = _gdewtf_stale_read(cache_key, normalized_path) if cache_key is not None else None
+        if stale is not None:
+            return stale
+        return {"ok": False, "error": "api_unavailable", "detail": "unexpected_client_error"}
+
+
+# Coalesce concurrent identical GETs. The cache prevents repeated calls after a
+# response; this in-flight map also prevents a burst of simultaneous commands
+# from all issuing the same upstream request before the first response arrives.
+_GDEWTF_API_INFLIGHT: dict[tuple[str, str, str], asyncio.Future] = {}
+
+
+async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
+               body: dict[str, Any] | None = None,
+               request_timeout: aiohttp.ClientTimeout | None = None,
+               skip_cache: bool = False) -> dict[str, Any]:
+    normalized_path = "/" + path.lstrip("/")
+    cache_ttl = (
+        _GDEWTF_API_CACHE_TTL.get(normalized_path, 0.0)
+        if method.upper() == "GET" and not skip_cache else 0.0
+    )
+    if cache_ttl <= 0:
+        return await _api_request(
+            method, path, params=params, body=body,
+            request_timeout=request_timeout, skip_cache=skip_cache,
+        )
+
+    cache_key = _gdewtf_cache_key(normalized_path, params)
+    timeout_total = request_timeout.total if request_timeout is not None else _TIMEOUT.total
+    inflight_key = (cache_key[0], cache_key[1], str(timeout_total))
+    now = time.monotonic()
+    cached = _GDEWTF_API_CACHE.get(cache_key)
+    if cached and now - cached[0] < cache_ttl:
+        return dict(cached[1])
+
+    owner = False
+    async with _GDEWTF_API_CACHE_LOCK:
+        # Re-check under the lock: another request may have populated the cache
+        # while this coroutine was waiting to enter the critical section.
+        cached = _GDEWTF_API_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < cache_ttl:
+            return dict(cached[1])
+        future = _GDEWTF_API_INFLIGHT.get(inflight_key)
+        if future is None:
+            future = asyncio.get_running_loop().create_future()
+            _GDEWTF_API_INFLIGHT[inflight_key] = future
+            owner = True
+
+    if not owner:
+        # Shield the shared request from cancellation of an individual waiter.
+        return dict(await asyncio.shield(future))
+
+    result: dict[str, Any] | None = None
+    try:
+        result = await _api_request(
+            method, path, params=params, body=body,
+            request_timeout=request_timeout, skip_cache=skip_cache,
+        )
+        return result
+    finally:
+        async with _GDEWTF_API_CACHE_LOCK:
+            if not future.done():
+                future.set_result(dict(result or {
+                    "ok": False, "error": "api_unavailable",
+                    "detail": "shared_request_interrupted",
+                }))
+            if _GDEWTF_API_INFLIGHT.get(inflight_key) is future:
+                _GDEWTF_API_INFLIGHT.pop(inflight_key, None)
+
+
+async def _gdewtf_write(
+    message: Message, action: str, target: str, path: str,
+    body: dict[str, Any], *,
+    request_timeout: aiohttp.ClientTimeout | None = None,
+) -> dict[str, Any]:
+    """Journal a mutation before sending it; never blindly replay an ambiguous write."""
+    database = globals().get("db")
+    actor = getattr(getattr(message, "from_user", None), "id", 0) or 0
+    chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or 0)
+    message_id = int(getattr(message, "message_id", 0) or 0)
+    if database is None or not chat_id or not message_id:
+        return {"ok": False, "error": "operation_journal_unavailable"}
+    event_key = f"gdewtf:{chat_id}:{message_id}:{action.casefold()}"
+    try:
+        claimed = await asyncio.to_thread(
+            begin_gdewtf_operation, database,
+            event_key=event_key, chat_id=chat_id, message_id=message_id,
+            actor_id=int(actor), action=action, target=target,
+            request_payload=body,
+        )
+    except Exception as exc:
+        log_gdewtf.exception(
+            "Could not persist GDE.WTF operation intent (action=%s chat=%s message=%s)",
+            action, chat_id, message_id,
+        )
+        return {"ok": False, "error": "operation_journal_unavailable", "detail": type(exc).__name__}
+    if not claimed:
+        log_gdewtf.warning(
+            "Duplicate GDE.WTF mutation suppressed (action=%s chat=%s message=%s)",
+            action, chat_id, message_id,
+        )
+        return {"ok": False, "error": "duplicate_operation"}
+
+    try:
+        result = await _api("POST", path, body=body, request_timeout=request_timeout)
+    except BaseException as exc:
+        try:
+            await asyncio.shield(asyncio.to_thread(
+                finish_gdewtf_operation, database, event_key, "uncertain",
+                f"{type(exc).__name__}: {str(exc)[:700]}",
+            ))
+        except Exception:
+            log.exception("Could not mark interrupted GDE.WTF operation uncertain: %s", event_key)
+        raise
+
+    error = str(result.get("error") or "")
+    detail = str(result.get("detail") or "")
+    status_code = int(result.get("http_status") or 0)
+    ambiguous = (
+        (error == "api_unavailable" and detail in {
+            "timeout", "connection", "client_error", "unexpected_client_error",
+        })
+        or status_code >= 500
+    )
+    final_status = "succeeded" if result.get("ok") else ("uncertain" if ambiguous else "failed")
+    try:
+        await asyncio.to_thread(
+            finish_gdewtf_operation, database, event_key, final_status,
+            None if result.get("ok") else f"{error or 'unknown_error'}:{detail}"[:700],
+        )
+    except Exception:
+        # The upstream response remains authoritative, but the journal must show
+        # an unfinished intent so an operator can reconcile it after a restart.
+        log.exception(
+            "Could not finalize GDE.WTF operation journal (action=%s key=%s status=%s)",
+            action, event_key, final_status,
+        )
+    if ambiguous:
+        result = {**result, "operation_uncertain": True}
+    return result
+
+
+async def _gdewtf_mark_operation(
+    message: Message, action: str, status: str, error: str | None = None,
+) -> None:
+    database = globals().get("db")
+    if database is None:
+        return
+    chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or 0)
+    message_id = int(getattr(message, "message_id", 0) or 0)
+    if not chat_id or not message_id:
+        return
+    event_key = f"gdewtf:{chat_id}:{message_id}:{action.casefold()}"
+    try:
+        await asyncio.to_thread(finish_gdewtf_operation, database, event_key, status, error)
+    except Exception:
+        log.exception("Could not update GDE.WTF operation journal key=%s", event_key)
 
 
 def _clean(value: Any, default: str = "—") -> str:
@@ -392,13 +566,25 @@ def _mod_line(mod: dict[str, Any]) -> str:
 def _error_text(data: dict[str, Any]) -> str:
     err = str(data.get("error") or "unknown_error")
     detail = str(data.get("detail") or "")
+    if data.get("operation_uncertain"):
+        return (
+            "Результат операции неизвестен: запрос мог быть выполнен GDE.WTF, "
+            "но ответ не дошёл. НЕ повторяй команду сейчас — сначала проверь профиль/журнал."
+        )
     if err == "api_unavailable" and detail == "connection":
         return "Не удалось подключиться к GDE.WTF (DNS/TCP/TLS). Проверь доступность домена с хоста Relax Dev."
     if err == "api_unavailable" and detail == "timeout":
         return "GDE.WTF API не ответил в отведённое время. Проверь доступность внешнего сервиса; бот продолжит обрабатывать другие команды."
+    if err == "api_unavailable" and detail == "upstream_server_error":
+        return "GDE.WTF вернул серверную ошибку. Для изменения статуса запрос мог быть принят — проверь профиль, не отправляй команду повторно."
+    if err == "rate_limited":
+        return "GDE.WTF ограничил частоту запросов. Подожди и повтори только после проверки результата предыдущего изменения."
     messages = {
         "api_key_not_configured": "Не задан секрет GDEWTF_API_KEY в окружении хоста.",
+        "operation_journal_unavailable": "Не удалось надёжно записать операцию в PostgreSQL. Изменение в GDE.WTF НЕ отправлялось.",
+        "duplicate_operation": "Эта операция с данного сообщения уже была отправлена или начата. Повтор заблокирован.",
         "api_unavailable": "GDE.WTF API временно недоступен или не ответил вовремя.",
+        "rate_limited": "GDE.WTF временно ограничил частоту запросов.",
         "unauthorized": "Ключ GDE.WTF отклонён. Проверь GDEWTF_API_KEY.",
         "not_found": "Модератор не найден.",
         "not_a_moderator": "Этот аккаунт не является модератором.",
@@ -625,6 +811,46 @@ def _gdewtf_profile_identity_values(profile: dict[str, Any]) -> set[str]:
     return values
 
 
+def _gdewtf_extract_mods(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize documented/legacy /mods response envelopes and deduplicate entries."""
+    found: list[dict[str, Any]] = []
+    visited: set[int] = set()
+
+    def walk(value: Any, depth: int = 0) -> None:
+        if depth > 4 or not isinstance(value, (dict, list)):
+            return
+        marker_id = id(value)
+        if marker_id in visited:
+            return
+        visited.add(marker_id)
+        if isinstance(value, list):
+            found.extend(row for row in value if isinstance(row, dict))
+            return
+        for key in ("mods", "moderators", "items", "results", "data"):
+            nested = value.get(key)
+            if isinstance(nested, (dict, list)):
+                walk(nested, depth + 1)
+
+    walk(data)
+    unique: dict[str, dict[str, Any]] = {}
+    for row in found:
+        identity = ""
+        for fields in (
+            ("pub", "public_code", "rnd_code", "code"),
+            ("tg_id", "telegram_id", "telegram_user_id", "telegramId", "telegramUserId", "user_id"),
+            ("username", "telegram_username", "tg_username"),
+        ):
+            identity = next((str(row.get(field)).strip().casefold()
+                             for field in fields if row.get(field) not in (None, "")), "")
+            if identity:
+                break
+        if not identity:
+            identity = json.dumps(row, sort_keys=True, ensure_ascii=False, default=str)
+        previous = unique.get(identity)
+        unique[identity] = ({**previous, **row} if previous else dict(row))
+    return list(unique.values())
+
+
 async def _gdewtf_resolve_mod(query: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Resolve a target consistently by @username, Telegram ID, or RND-XXXX."""
     q = query.strip()
@@ -658,15 +884,7 @@ async def _gdewtf_resolve_mod(query: str) -> tuple[dict[str, Any] | None, dict[s
     # complete directory and compare all known identity fields locally.
     directory = await _api("GET", "/mods")
     if directory.get("ok"):
-        entries: list[Any] = []
-        for key in ("mods", "moderators", "items", "results", "data"):
-            value = directory.get(key)
-            if isinstance(value, list):
-                entries.extend(value)
-            elif isinstance(value, dict):
-                for nested_key in ("mods", "moderators", "items", "results"):
-                    if isinstance(value.get(nested_key), list):
-                        entries.extend(value[nested_key])
+        entries = _gdewtf_extract_mods(directory)
         wanted = _gdewtf_identity_normalize(q)
         for candidate in entries:
             if isinstance(candidate, dict) and wanted in _gdewtf_profile_identity_values(candidate):
@@ -873,6 +1091,7 @@ async def _gdewtf_authorize(user_id: int, action: str, username: str | None = No
 async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | None = None) -> tuple[bool, str]:
     """Resolve identity quickly, caching only a successfully verified profile briefly."""
     mod: dict[str, Any] | None = None
+    cached_profile = False
     api_errors: list[str] = []
     transport_failure: dict[str, Any] | None = None
 
@@ -883,6 +1102,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
         candidate = cached[1]
         if _gdewtf_profile_matches_telegram(candidate, user_id, username):
             mod = candidate
+            cached_profile = True
         else:
             _GDEWTF_ACCESS_CACHE.pop(user_id, None)
     elif cached:
@@ -890,7 +1110,10 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
 
     # Authorization must fail quickly when the external service is unhealthy;
     # the circuit breaker prevents every command from paying this timeout.
-    timeout = aiohttp.ClientTimeout(total=0.65, connect=0.3, sock_read=0.45)
+    # A sub-second auth deadline caused false denials on ordinary upstream jitter.
+    # Cache/coalescing keeps the common path fast; allow one bounded 1.25s lookup
+    # rather than making healthy but briefly busy profiles appear unlinked.
+    timeout = aiohttp.ClientTimeout(total=1.25, connect=0.35, sock_read=0.9)
 
     async def lookup(query: str) -> dict[str, Any]:
         # Reuse the short positive GET cache. Evicting /mod before every lookup
@@ -943,15 +1166,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
         if not directory.get("ok"):
             transport_failure = directory
         else:
-            entries: list[Any] = []
-            for key in ("mods", "moderators", "items", "results", "data"):
-                value = directory.get(key)
-                if isinstance(value, list):
-                    entries.extend(value)
-                elif isinstance(value, dict):
-                    for nested_key in ("mods", "moderators", "items", "results"):
-                        if isinstance(value.get(nested_key), list):
-                            entries.extend(value[nested_key])
+            entries = _gdewtf_extract_mods(directory)
             for candidate in entries:
                 if isinstance(candidate, dict) and _gdewtf_profile_matches_telegram(candidate, user_id, username):
                     mod = candidate
@@ -998,15 +1213,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
             request_timeout=aiohttp.ClientTimeout(total=1.5, connect=0.5, sock_read=1.0),
         )
         if directory.get("ok"):
-            entries: list[Any] = []
-            for key in ("mods", "moderators", "items", "results", "data"):
-                value = directory.get(key)
-                if isinstance(value, list):
-                    entries.extend(value)
-                elif isinstance(value, dict):
-                    for nested_key in ("mods", "moderators", "items", "results"):
-                        if isinstance(value.get(nested_key), list):
-                            entries.extend(value[nested_key])
+            entries = _gdewtf_extract_mods(directory)
             for entry in entries:
                 if isinstance(entry, dict) and _gdewtf_profile_matches_telegram(entry, user_id, username):
                     public_code = _gdewtf_public_code(entry)
@@ -1027,12 +1234,17 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
             "Привяжи Telegram к профилю модератора."
         )
 
-    rnd_response = await _api(
-        "GET", "/mod", params={"q": public_code},
-        request_timeout=aiohttp.ClientTimeout(total=0.8, connect=0.3, sock_read=0.5),
-        skip_cache=True,
-    )
-    rnd_profile = rnd_response.get("mod") if rnd_response.get("ok") and isinstance(rnd_response.get("mod"), dict) else None
+    # A positive cache entry is stored only after the canonical RND lookup
+    # and Telegram identity verification below. Reuse it for its short TTL:
+    # re-fetching the same RND profile on every command defeated the cache.
+    if cached_profile:
+        rnd_profile = mod
+    else:
+        rnd_response = await _api(
+            "GET", "/mod", params={"q": public_code},
+            request_timeout=aiohttp.ClientTimeout(total=1.35, connect=0.35, sock_read=1.0),
+        )
+        rnd_profile = rnd_response.get("mod") if rnd_response.get("ok") and isinstance(rnd_response.get("mod"), dict) else None
     if not rnd_profile:
         log_gdewtf.warning(
             "GDE.WTF RND permission lookup failed: telegram_id=%s rnd=%s action=%s error=%s",
@@ -1355,7 +1567,7 @@ async def gdewtf_command(message: Message) -> None:
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
                 return
-            mods = [m for m in (data.get("mods") or []) if isinstance(m, dict)]
+            mods = _gdewtf_extract_mods(data)
             if action == "топ":
                 mods.sort(key=lambda m: float(m.get("rating") or 0), reverse=True)
                 rows = [
@@ -1383,16 +1595,7 @@ async def gdewtf_command(message: Message) -> None:
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
                 return
-            mods: list[dict[str, Any]] = []
-            for key in ("mods", "moderators", "items", "results", "data"):
-                value = data.get(key)
-                if isinstance(value, list):
-                    mods.extend(x for x in value if isinstance(x, dict))
-                elif isinstance(value, dict):
-                    for nested_key in ("mods", "moderators", "items", "results"):
-                        nested = value.get(nested_key)
-                        if isinstance(nested, list):
-                            mods.extend(x for x in nested if isinstance(x, dict))
+            mods = _gdewtf_extract_mods(data)
             # Deduplicate the API directory in case the response wraps the same
             # list in both "data" and "mods".
             unique_mods: dict[str, dict[str, Any]] = {}
@@ -1443,15 +1646,18 @@ async def gdewtf_command(message: Message) -> None:
                 }
             db_available = db is not None
             if db_available:
+                def load_audit_chat_page(table: str, offset: int) -> list[dict[str, Any]]:
+                    return (
+                        db.table(table).select("user_id,username,first_name,chat_id")
+                        .eq("chat_id", message.chat.id)
+                        .range(offset, offset + 999).execute().data or []
+                    )
+
                 for table, label in (("bot_users", "профили бота"), ("bot_activity_events", "история сообщений")):
                     try:
                         offset = 0
                         while offset < 10000:
-                            page = (
-                                db.table(table).select("user_id,username,first_name,chat_id")
-                                .eq("chat_id", message.chat.id)
-                                .range(offset, offset + 999).execute().data or []
-                            )
+                            page = await asyncio.to_thread(load_audit_chat_page, table, offset)
                             for row in page:
                                 row["_source"] = label
                                 add_known(row)
@@ -1463,7 +1669,10 @@ async def gdewtf_command(message: Message) -> None:
                 # Explicit links are stronger than username guesses. Keep them as
                 # extra evidence when the table exists in the deployed schema.
                 try:
-                    links = db_rows("bot_gdewtf_project_links", 1000, chat_id=message.chat.id)
+                    links = await asyncio.to_thread(
+                        db_rows, "bot_gdewtf_project_links", 1000,
+                        chat_id=message.chat.id,
+                    )
                     for row in links:
                         add_known({"user_id": row.get("telegram_user_id"), "username": row.get("telegram_username"), "first_name": row.get("gdewtf_pub") or "Связанный профиль", "_source": "связь GDE.WTF"})
                         uid = int(row.get("telegram_user_id") or 0)
@@ -1507,7 +1716,9 @@ async def gdewtf_command(message: Message) -> None:
                         return row, None
             verified = await asyncio.gather(*(verify_member(row) for row in known.values()))
             unknown_membership = 0
+            membership_by_id: dict[int, bool | None] = {}
             for row, is_current in verified:
+                membership_by_id[int(row["user_id"])] = is_current
                 if is_current is True:
                     current.append(row)
                 elif is_current is False:
@@ -1556,6 +1767,60 @@ async def gdewtf_command(message: Message) -> None:
                         return True, "username"
                 return False, ""
 
+            # Reverse direction: the panel directory can contain moderators who
+            # are not in this Telegram moderator chat. Query Telegram for every
+            # explicit Telegram ID supplied by the panel, not only people already
+            # observed in the bot's local chat history.
+            panel_only: list[str] = []
+            panel_ids: dict[int, dict[str, Any]] = {}
+            for mod in mods:
+                raw_id = next((
+                    mod.get(field) for field in (
+                        "tg_id", "telegram_id", "telegram_user_id",
+                        "telegramId", "telegramUserId", "user_id",
+                    ) if mod.get(field) is not None and str(mod.get(field)).strip().isdigit()
+                ), None)
+                if raw_id is None:
+                    continue
+                uid = int(raw_id)
+                if uid > 0:
+                    panel_ids.setdefault(uid, mod)
+
+            # Reuse the current-member checks already made above; query only
+            # panel identities not present in the known-chat candidate set.
+            panel_unknown = 0
+            panel_semaphore = asyncio.Semaphore(8)
+            async def verify_panel_member(uid: int, mod: dict[str, Any]) -> tuple[int, dict[str, Any], bool | None]:
+                if uid in known:
+                    return uid, mod, membership_by_id.get(uid)
+                async with panel_semaphore:
+                    try:
+                        member = await bot.get_chat_member(message.chat.id, uid)
+                        status = getattr(member, "status", None)
+                        return uid, mod, status not in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}
+                    except TelegramBadRequest as exc:
+                        err = str(exc).casefold()
+                        if any(marker in err for marker in ("user not found", "participant_id_invalid", "user_id_invalid", "participant not found")):
+                            return uid, mod, False
+                        return uid, mod, None
+                    except Exception:
+                        return uid, mod, None
+
+            panel_checks = await asyncio.gather(*(
+                verify_panel_member(uid, mod) for uid, mod in panel_ids.items()
+            ))
+            for uid, mod, is_member in panel_checks:
+                if is_member is False:
+                    display = str(mod.get("nick") or mod.get("name") or mod.get("username") or mod.get("pub") or "Без имени")
+                    pub = str(mod.get("pub") or mod.get("public_code") or mod.get("rnd_code") or mod.get("code") or "RND не указан")
+                    username = str(mod.get("username") or mod.get("telegram_username") or "").strip().lstrip("@")
+                    line = f"{_clean(display)} · <code>{_clean(pub)}</code> · <code>ID {uid}</code>"
+                    if username and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+                        line += f" · <code>@{_clean(username)}</code>"
+                    panel_only.append(line)
+                elif is_member is None:
+                    panel_unknown += 1
+
             in_project: list[str] = []
             not_in_project: list[str] = []
             uncertain: list[str] = []
@@ -1580,17 +1845,19 @@ async def gdewtf_command(message: Message) -> None:
                     body += f"\n…и ещё {len(rows) - limit}"
                 return f"\n\n<b>{title}: {len(rows)}</b>\n{body}"
             output = (
-                "🔎 <b>КТО В МОДЕРСКОЙ, НО НЕ МОДЕРАТОР GDE.WTF</b>\n"
+                "🔎 <b>СВЕРКА МОДЕРАТОРСКОЙ: TELEGRAM ↔ GDE.WTF</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Модераторов в проекте/API: <b>{len(mods)}</b>\n"
+                f"Модераторов в панели GDE.WTF: <b>{len(mods)}</b>\n"
                 f"Известных Telegram-пользователей проверено: <b>{len(known)}</b>\n"
-                f"Текущих участников подтверждено: <b>{len(current)}</b>\n"
-                f"Совпали с проектом: <b>{len(in_project)}</b>\n"
-                f"Кандидаты — нет в списке модераторов: <b>{len(not_in_project)}</b>\n"
-                f"Не удалось подтвердить членство: <b>{unknown_membership}</b>"
-                + section("🚩 В Telegram есть, в списке модераторов проекта не найден", not_in_project)
-                + section("✅ Найдены и в Telegram, и в проекте", in_project, 10)
-                + "\n\n<i>Важно: Telegram не предоставляет боту полный список обычных участников. Проверены участники, известные базе/истории бота, последние авторы сообщений, администраторы и автор команды. Если часть из 62 человек ещё не попадала в данные бота, она не попадёт в результат. Совпадение по username слабее ID; аккаунты MAX без связанного Telegram могут выглядеть как несовпадение.</i>"
+                f"Участников чата подтверждено: <b>{len(current)}</b>\n"
+                f"Совпали в обеих системах: <b>{len(in_project)}</b>\n"
+                f"В чате, но не в панели: <b>{len(not_in_project)}</b>\n"
+                f"В панели, но не в чате: <b>{len(panel_only)}</b>\n"
+                f"Не удалось проверить членство: <b>{unknown_membership + panel_unknown}</b>"
+                + section("🚩 ЕСТЬ В МОДЕРСКОМ ЧАТЕ, НО НЕТ В ПАНЕЛИ", not_in_project)
+                + section("🟠 ЕСТЬ В ПАНЕЛИ, НО НЕТ В МОДЕРСКОМ ЧАТЕ", panel_only)
+                + section("✅ ЕСТЬ И В ЧАТЕ, И В ПАНЕЛИ", in_project, 10)
+                + "\n\n<i>Ограничение Telegram: бот не может получить полный список всех обычных участников группы. Для стороны чата используются сохранённая история, последние авторы сообщений, администраторы и автор команды. Для стороны панели проверяются все модераторы, у которых API возвращает Telegram ID. Если у профиля нет Telegram ID или Telegram не отвечает на проверку, он попадёт в неопределённые, а не будет ошибочно объявлен отсутствующим.</i>"
             )
             await _gdewtf_safe_answer(message, output[:3900], parse_mode=ParseMode.HTML, disable_web_page_preview=True)
             return
@@ -1601,7 +1868,7 @@ async def gdewtf_command(message: Message) -> None:
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
                 return
-            mods = [m for m in (data.get("mods") or []) if isinstance(m, dict)]
+            mods = _gdewtf_extract_mods(data)
             # Compact directory: one line per moderator, remove duplicated city/role
             # labels and the redundant @username. Keep the display name clickable.
             title = f"🌐 <b>Модераторы GDE.WTF · {len(mods)}</b>\n"
@@ -1726,7 +1993,7 @@ async def gdewtf_command(message: Message) -> None:
             # Reason is optional in the command. The external API requires a
             # non-empty reason, so use a default only in the API payload.
             api_reason = reason or "Выдал варн"
-            data = await _api("POST", "/warn", body={"q": q, "reason": api_reason, "by": f"GDE.WTF / {message.from_user.id}"})
+            data = await _gdewtf_write(message, action, q, "/warn", body={"q": q, "reason": api_reason, "by": f"GDE.WTF / {message.from_user.id}"})
             if not data.get("ok") and data.get("error") == "api_unavailable" and data.get("detail") == "timeout":
                 _gdewtf_invalidate_api_cache()
                 verify = await _api(
@@ -1745,8 +2012,10 @@ async def gdewtf_command(message: Message) -> None:
                     after_count_known = False
                     after_count = 0
                 if before_count_known and after_count_known and after_count > before_count:
+                    await _gdewtf_mark_operation(message, action, "succeeded", "confirmed_by_read_after_timeout")
                     data = {"ok": True, "pub": verify_mod.get("pub") or q, "mod": verify_mod, "warns_count": after_count, "verified_after_timeout": True}
                 else:
+                    await _gdewtf_mark_operation(message, action, "uncertain", "warn_timeout_not_confirmed_by_profile_read")
                     log_gdewtf.warning(
                         "GDE.WTF /warn timed out; warning not confirmed for q=%r "
                         "(before=%s known=%s after=%s known=%s)",
@@ -1776,7 +2045,7 @@ async def gdewtf_command(message: Message) -> None:
             if visible_index < 1 or visible_index > len(warns):
                 await _gdewtf_safe_answer(message, f"Номер должен быть от 1 до {len(warns)}. Укажи <code>!варны {escape(str(q))}</code>.")
                 return
-            data = await _api("POST", "/warn/clear", body={"q": q, "index": visible_index - 1})
+            data = await _gdewtf_write(message, action, q, "/warn/clear", body={"q": q, "index": visible_index - 1})
         elif action in {"снятьварны", "снять-варны", "warnclear"}:
             if not rest:
                 await _gdewtf_safe_answer(message, "Формат: <code>!снятьварны @username</code> — снять все предупреждения.")
@@ -1791,17 +2060,17 @@ async def gdewtf_command(message: Message) -> None:
             if not warns and not int(profile.get("warns_count") or 0):
                 await _gdewtf_safe_answer(message, f"ℹ️ У <code>{_clean(profile.get('pub') or q)}</code> нет предупреждений — снимать нечего.")
                 return
-            data = await _api("POST", "/warn/clear", body={"q": q})
+            data = await _gdewtf_write(message, action, q, "/warn/clear", body={"q": q})
         elif action in {"ник", "nick"}:
             if len(rest) < 2:
                 await _gdewtf_safe_answer(message, "Формат: <code>!ник @username новый_ник</code> или <code>!ник @username -</code>")
                 return
-            data = await _api("POST", "/nick", body={"q": rest[0], "nick": "" if rest[1] == "-" else " ".join(rest[1:])})
+            data = await _gdewtf_write(message, action, rest[0], "/nick", body={"q": rest[0], "nick": "" if rest[1] == "-" else " ".join(rest[1:])})
         elif action in {"город", "city"}:
             if len(rest) < 2:
                 await _gdewtf_safe_answer(message, "Формат: <code>!город @username city_id</code> (для удаления укажи -)")
                 return
-            data = await _api("POST", "/city", body={"q": rest[0], "city": "" if rest[1] == "-" else rest[1]})
+            data = await _gdewtf_write(message, action, rest[0], "/city", body={"q": rest[0], "city": "" if rest[1] == "-" else rest[1]})
         elif action in {"амб", "amb", "модер", "модератор"}:
             if len(rest) < 2:
                 syntax = "!амб Омск" if action in {"амб", "amb"} else "!модер Тула"
@@ -1814,8 +2083,8 @@ async def gdewtf_command(message: Message) -> None:
             body = {"q": rest[0], "city": city_name, "perms": "Лента"}
             if action in {"амб", "amb"}:
                 body["amb"] = True
-            data = await _api(
-                "POST", "/mod/set", body=body,
+            data = await _gdewtf_write(
+                message, action, rest[0], "/mod/set", body=body,
                 request_timeout=aiohttp.ClientTimeout(total=2.5, connect=0.7, sock_read=1.8),
             )
         elif action in {"рег", "rgov", "регион", "региональный"}:
@@ -1861,14 +2130,14 @@ async def gdewtf_command(message: Message) -> None:
             if len(options) > 1:
                 permission_text = " ".join(options[1:])
                 body["perms"] = permission_text if permission_text.lower() in {"all", "full", "*", "лента", "старший"} else [p for p in re.split(r"[,; ]+", permission_text) if p]
-            data = await _api("POST", "/mod/set", body=body)
+            data = await _gdewtf_write(message, action, rest[0], "/mod/set", body=body)
         elif action in {"снять", "modremove"}:
             if not rest:
                 await _gdewtf_safe_answer(message, "Формат: <code>!снять @username</code>")
                 return
             remove_q = rest[0]
-            data = await _api(
-                "POST", "/mod/remove", body={"q": remove_q},
+            data = await _gdewtf_write(
+                message, action, remove_q, "/mod/remove", body={"q": remove_q},
                 request_timeout=aiohttp.ClientTimeout(total=1.2, connect=0.5, sock_read=0.7),
             )
             # Never chain a second slow request inside the Telegram update handler.
@@ -1886,8 +2155,8 @@ async def gdewtf_command(message: Message) -> None:
             body = {"q": rest[0], "ban": True}
             if len(rest) > 1:
                 body["reason"] = " ".join(rest[1:])
-            data = await _api(
-                "POST", "/ban", body=body,
+            data = await _gdewtf_write(
+                message, action, rest[0], "/ban", body=body,
                 request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0),
             )
         elif action in {"разбан", "unban", "анбан"}:
@@ -1896,8 +2165,8 @@ async def gdewtf_command(message: Message) -> None:
                 return
             # Send the original @username/RND-code straight to the API so the
             # server can unban even when the target is absent from /mods.
-            data = await _api(
-                "POST", "/ban", body={"q": rest[0], "ban": False},
+            data = await _gdewtf_write(
+                message, action, rest[0], "/ban", body={"q": rest[0], "ban": False},
                 request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0),
             )
         else:
@@ -2038,7 +2307,7 @@ async def gdewtf_panel_callback(callback: CallbackQuery) -> None:
             if not data.get("ok"):
                 await callback.message.edit_text("⚠️ " + _error_text(data), reply_markup=_gdewtf_panel_keyboard())
             else:
-                mods = [m for m in (data.get("mods") or []) if isinstance(m, dict)]
+                mods = _gdewtf_extract_mods(data)
                 mods.sort(key=lambda m: float(m.get("rating") or 0), reverse=True)
                 rows = [f"{i}. {_mod_line(m)} · рейтинг <b>{_clean(m.get('rating', 0))}</b>" for i, m in enumerate(mods[:15], 1)]
                 await callback.message.edit_text("🏆 <b>Рейтинг GDE.WTF</b>\n\n" + ("\n".join(rows) or "Нет данных.")[:3600], reply_markup=_gdewtf_panel_keyboard())
@@ -8867,24 +9136,29 @@ async def _configure_telegram_menu(
 
 async def main() -> None:
     global _SCHEMA_PROBLEMS
-    log.info("GDE.WTF build tag: low-latency-auth-cache30-telegram15-20261122-r1")
+    log.info("GDE.WTF build tag: gdewtf-resilience-rnd-bidirectional-20261201-r1")
     # Do not change Telegram bot profile fields on every process start. Telegram
     # rate-limits setMyName/setMyDescription; branding should be configured once
     # manually, not repeated during host restarts/deployments.
-    if db is not None:
-        try:
-            await asyncio.to_thread(ensure_reliability_schema, db)
-            log.info("Persistent Telegram update journal schema is ready")
-            schema_problems = await asyncio.to_thread(check_schema, db)
-            _SCHEMA_PROBLEMS = list(schema_problems)
-            if schema_problems:
-                log.error("PostgreSQL schema compatibility check found %s issue(s): %s",
-                          len(schema_problems), " | ".join(schema_problems))
-            else:
-                log.info("PostgreSQL schema compatibility check passed")
-        except Exception:
-            # A temporary PostgreSQL outage must not kill the whole bot before polling starts.
-            log.exception("PostgreSQL schema check failed during startup; continuing with runtime retries")
+    if db is None:
+        raise RuntimeError("PostgreSQL is required for persistent update deduplication and operation journaling.")
+    # Do not start polling until the durable idempotency tables exist. Continuing
+    # without them would silently disable duplicate protection and block every
+    # GDE.WTF mutation journal write. run_forever applies bounded restart backoff.
+    await asyncio.to_thread(ensure_reliability_schema, db)
+    log.info("Persistent Telegram update and GDE.WTF operation journals are ready")
+    try:
+        schema_problems = await asyncio.to_thread(check_schema, db)
+        _SCHEMA_PROBLEMS = list(schema_problems)
+        if schema_problems:
+            log.error("PostgreSQL schema compatibility check found %s issue(s): %s",
+                      len(schema_problems), " | ".join(schema_problems))
+        else:
+            log.info("PostgreSQL schema compatibility check passed")
+    except Exception:
+        # The required idempotency migrations have already succeeded. Broader
+        # compatibility diagnostics must not hold polling hostage during a transient read failure.
+        log.exception("PostgreSQL compatibility diagnostics unavailable; required reliability schema is ready")
     # The durable spool survives process restarts when the host keeps its working directory.
     pending_count = activity_spool_size()
     if pending_count:

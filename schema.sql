@@ -1142,4 +1142,23 @@ create table if not exists public.bot_telegram_updates (
 create index if not exists bot_telegram_updates_status_updated_idx
     on public.bot_telegram_updates (status, updated_at);
 
+-- Durable intent/outcome journal for every GDE.WTF mutation issued by Telegram.
+-- 'uncertain' means the upstream may have committed; never auto-replay it.
+create table if not exists public.bot_gdewtf_operation_journal (
+    event_key text primary key,
+    chat_id bigint not null,
+    message_id bigint not null,
+    actor_id bigint not null,
+    action text not null,
+    target text not null,
+    request_payload jsonb not null default '{}'::jsonb,
+    status text not null default 'started'
+        check (status in ('started', 'succeeded', 'failed', 'uncertain')),
+    last_error text,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now()
+);
+create index if not exists bot_gdewtf_operation_journal_status_idx
+    on public.bot_gdewtf_operation_journal (status, updated_at);
+
 -- Keep the update journal bounded without touching active/in-flight rows.
