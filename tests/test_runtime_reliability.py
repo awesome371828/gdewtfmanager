@@ -202,7 +202,7 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         start = SOURCE.index('elif action in {"снять", "modremove"}:')
         end = SOURCE.index('elif action in {"бан", "ban"}:', start)
         body = SOURCE[start:end]
-        self.assertIn("total=1.2", body)
+        self.assertIn("total=4.0", body)
         self.assertIn("automatic retry suppressed", body)
         self.assertNotIn("verify = await _api", body)
         self.assertNotIn("total=3", body)
