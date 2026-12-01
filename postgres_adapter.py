@@ -235,6 +235,24 @@ class PostgresClient:
         idle_transaction_timeout_ms = bounded_env_int(
             "POSTGRES_IDLE_TRANSACTION_TIMEOUT_MS", 15000, 1000, 60000
         )
+        def configure_connection(conn) -> None:
+            # Relax Dev's PostgreSQL endpoint rejects statement_timeout when
+            # sent in libpq startup "options". Apply limits after authentication
+            # instead, using PostgreSQL's session-level set_config().
+            conn.execute(
+                "SELECT set_config('statement_timeout', %s, false)",
+                (str(statement_timeout_ms),),
+            )
+            conn.execute(
+                "SELECT set_config('lock_timeout', %s, false)",
+                (str(lock_timeout_ms),),
+            )
+            conn.execute(
+                "SELECT set_config('idle_in_transaction_session_timeout', %s, false)",
+                (str(idle_transaction_timeout_ms),),
+            )
+            conn.commit()
+
         self.pool = ConnectionPool(
             conninfo=self.dsn,
             # Bound pool wait and SQL execution separately. This prevents a
@@ -248,12 +266,8 @@ class PostgresClient:
                 "connect_timeout": 3,
                 "sslmode": "disable",
                 "row_factory": dict_row,
-                "options": (
-                    f"-c statement_timeout={statement_timeout_ms} "
-                    f"-c lock_timeout={lock_timeout_ms} "
-                    f"-c idle_in_transaction_session_timeout={idle_transaction_timeout_ms}"
-                ),
             },
+            configure=configure_connection,
             open=True,
             name="gdewtf-postgres",
         )
