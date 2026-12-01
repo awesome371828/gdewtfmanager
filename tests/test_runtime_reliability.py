@@ -39,9 +39,23 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         start = SOURCE.index("async def _gdewtf_authorize")
         end = SOURCE.index("async def _gdewtf_safe_answer", start)
         body = SOURCE[start:end]
-        self.assertIn("total=0.65", body)
+        self.assertIn("total=1.25", body)
         self.assertIn("transport_failure", body)
         self.assertIn("return False", body)
+
+    def test_gdewtf_identical_gets_are_coalesced_before_cache_fill(self):
+        start = SOURCE.index("async def _api(method:")
+        end = SOURCE.index("async def _gdewtf_write(", start)
+        body = SOURCE[start:end]
+        self.assertIn("_GDEWTF_API_INFLIGHT", body)
+        self.assertIn("asyncio.shield(future)", body)
+        self.assertIn("shared_request_interrupted", body)
+        self.assertIn("timeout_total", body)
+
+    def test_gdewtf_api_request_has_a_separate_transport_implementation(self):
+        self.assertIn("async def _api_request(", SOURCE)
+        self.assertIn("async def _api(method:", SOURCE)
+        self.assertIn("await _api_request(", SOURCE)
 
     def test_targetless_warn_and_ban_check_permissions_before_usage_hint(self):
         start = SOURCE.index("async def gdewtf_command")
