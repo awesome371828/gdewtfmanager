@@ -9028,20 +9028,25 @@ async def main() -> None:
     # Do not change Telegram bot profile fields on every process start. Telegram
     # rate-limits setMyName/setMyDescription; branding should be configured once
     # manually, not repeated during host restarts/deployments.
-    if db is not None:
-        try:
-            await asyncio.to_thread(ensure_reliability_schema, db)
-            log.info("Persistent Telegram update journal schema is ready")
-            schema_problems = await asyncio.to_thread(check_schema, db)
-            _SCHEMA_PROBLEMS = list(schema_problems)
-            if schema_problems:
-                log.error("PostgreSQL schema compatibility check found %s issue(s): %s",
-                          len(schema_problems), " | ".join(schema_problems))
-            else:
-                log.info("PostgreSQL schema compatibility check passed")
-        except Exception:
-            # A temporary PostgreSQL outage must not kill the whole bot before polling starts.
-            log.exception("PostgreSQL schema check failed during startup; continuing with runtime retries")
+    if db is None:
+        raise RuntimeError("PostgreSQL is required for persistent update deduplication and operation journaling.")
+    # Do not start polling until the durable idempotency tables exist. Continuing
+    # without them would silently disable duplicate protection and block every
+    # GDE.WTF mutation journal write. run_forever applies bounded restart backoff.
+    await asyncio.to_thread(ensure_reliability_schema, db)
+    log.info("Persistent Telegram update and GDE.WTF operation journals are ready")
+    try:
+        schema_problems = await asyncio.to_thread(check_schema, db)
+        _SCHEMA_PROBLEMS = list(schema_problems)
+        if schema_problems:
+            log.error("PostgreSQL schema compatibility check found %s issue(s): %s",
+                      len(schema_problems), " | ".join(schema_problems))
+        else:
+            log.info("PostgreSQL schema compatibility check passed")
+    except Exception:
+        # The required idempotency migrations have already succeeded. Broader
+        # compatibility diagnostics must not hold polling hostage during a transient read failure.
+        log.exception("PostgreSQL compatibility diagnostics unavailable; required reliability schema is ready")
     # The durable spool survives process restarts when the host keeps its working directory.
     pending_count = activity_spool_size()
     if pending_count:
