@@ -431,6 +431,23 @@ async def _gdewtf_write(
     return result
 
 
+async def _gdewtf_mark_operation(
+    message: Message, action: str, status: str, error: str | None = None,
+) -> None:
+    database = globals().get("db")
+    if database is None:
+        return
+    chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or 0)
+    message_id = int(getattr(message, "message_id", 0) or 0)
+    if not chat_id or not message_id:
+        return
+    event_key = f"gdewtf:{chat_id}:{message_id}:{action.casefold()}"
+    try:
+        await asyncio.to_thread(finish_gdewtf_operation, database, event_key, status, error)
+    except Exception:
+        log.exception("Could not update GDE.WTF operation journal key=%s", event_key)
+
+
 def _clean(value: Any, default: str = "—") -> str:
     if value is None or value == "":
         return default
@@ -465,12 +482,19 @@ def _mod_line(mod: dict[str, Any]) -> str:
 def _error_text(data: dict[str, Any]) -> str:
     err = str(data.get("error") or "unknown_error")
     detail = str(data.get("detail") or "")
+    if data.get("operation_uncertain"):
+        return (
+            "Результат операции неизвестен: запрос мог быть выполнен GDE.WTF, "
+            "но ответ не дошёл. НЕ повторяй команду сейчас — сначала проверь профиль/журнал."
+        )
     if err == "api_unavailable" and detail == "connection":
         return "Не удалось подключиться к GDE.WTF (DNS/TCP/TLS). Проверь доступность домена с хоста Relax Dev."
     if err == "api_unavailable" and detail == "timeout":
         return "GDE.WTF API не ответил в отведённое время. Проверь доступность внешнего сервиса; бот продолжит обрабатывать другие команды."
     messages = {
         "api_key_not_configured": "Не задан секрет GDEWTF_API_KEY в окружении хоста.",
+        "operation_journal_unavailable": "Не удалось надёжно записать операцию в PostgreSQL. Изменение в GDE.WTF НЕ отправлялось.",
+        "duplicate_operation": "Эта операция с данного сообщения уже была отправлена или начата. Повтор заблокирован.",
         "api_unavailable": "GDE.WTF API временно недоступен или не ответил вовремя.",
         "unauthorized": "Ключ GDE.WTF отклонён. Проверь GDEWTF_API_KEY.",
         "not_found": "Модератор не найден.",
@@ -1876,7 +1900,10 @@ async def gdewtf_command(message: Message) -> None:
                     after_count_known = False
                     after_count = 0
                 if before_count_known and after_count_known and after_count > before_count:
+                    await _gdewtf_mark_operation(message, action, "succeeded", "confirmed_by_read_after_timeout")
                     data = {"ok": True, "pub": verify_mod.get("pub") or q, "mod": verify_mod, "warns_count": after_count, "verified_after_timeout": True}
+                else:
+                    await _gdewtf_mark_operation(message, action, "uncertain", "warn_timeout_not_confirmed_by_profile_read")
                 else:
                     log_gdewtf.warning(
                         "GDE.WTF /warn timed out; warning not confirmed for q=%r "
