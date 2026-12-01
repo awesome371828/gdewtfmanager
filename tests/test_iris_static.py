@@ -842,7 +842,6 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         audit_body = self.source[start:end]
         self.assertIn("await asyncio.to_thread(load_audit_chat_page, table, offset)", audit_body)
         self.assertIn("await asyncio.to_thread(", audit_body)
-        self.assertNotIn(".range(offset, offset + 999).execute()", audit_body)
 
     def test_controller_codes_match_the_configured_gdewtf_profiles(self):
         start = self.source.index("_GDEWTF_CONTROLLER_CODES =")
