@@ -48,6 +48,7 @@ from aiogram.types import (
 from postgres_adapter import PostgresClient, create_client_from_env
 from gdewtf_reliability import (
     PersistentUpdateDeduplicationMiddleware, LatencyProfiler, ensure_reliability_schema,
+    begin_gdewtf_operation, finish_gdewtf_operation,
 )
 
 try:
@@ -356,6 +357,78 @@ async def _api(method: str, path: str, *, params: dict[str, Any] | None = None,
         if stale is not None:
             return stale
         return {"ok": False, "error": "api_unavailable", "detail": "client_error"}
+
+
+async def _gdewtf_write(
+    message: Message, action: str, target: str, path: str,
+    body: dict[str, Any], *,
+    request_timeout: aiohttp.ClientTimeout | None = None,
+) -> dict[str, Any]:
+    """Journal a mutation before sending it; never blindly replay an ambiguous write."""
+    database = globals().get("db")
+    actor = getattr(getattr(message, "from_user", None), "id", 0) or 0
+    chat_id = int(getattr(getattr(message, "chat", None), "id", 0) or 0)
+    message_id = int(getattr(message, "message_id", 0) or 0)
+    if database is None or not chat_id or not message_id:
+        return {"ok": False, "error": "operation_journal_unavailable"}
+    event_key = f"gdewtf:{chat_id}:{message_id}:{action.casefold()}"
+    try:
+        claimed = await asyncio.to_thread(
+            begin_gdewtf_operation, database,
+            event_key=event_key, chat_id=chat_id, message_id=message_id,
+            actor_id=int(actor), action=action, target=target,
+            request_payload=body,
+        )
+    except Exception as exc:
+        log_gdewtf.exception(
+            "Could not persist GDE.WTF operation intent (action=%s chat=%s message=%s)",
+            action, chat_id, message_id,
+        )
+        return {"ok": False, "error": "operation_journal_unavailable", "detail": type(exc).__name__}
+    if not claimed:
+        log_gdewtf.warning(
+            "Duplicate GDE.WTF mutation suppressed (action=%s chat=%s message=%s)",
+            action, chat_id, message_id,
+        )
+        return {"ok": False, "error": "duplicate_operation"}
+
+    try:
+        result = await _api("POST", path, body=body, request_timeout=request_timeout)
+    except BaseException as exc:
+        try:
+            await asyncio.shield(asyncio.to_thread(
+                finish_gdewtf_operation, database, event_key, "uncertain",
+                f"{type(exc).__name__}: {str(exc)[:700]}",
+            ))
+        except Exception:
+            log.exception("Could not mark interrupted GDE.WTF operation uncertain: %s", event_key)
+        raise
+
+    error = str(result.get("error") or "")
+    detail = str(result.get("detail") or "")
+    status_code = int(result.get("http_status") or 0)
+    ambiguous = (
+        (error == "api_unavailable" and detail in {
+            "timeout", "connection", "client_error", "unexpected_client_error",
+        })
+        or status_code >= 500
+    )
+    final_status = "succeeded" if result.get("ok") else ("uncertain" if ambiguous else "failed")
+    try:
+        await asyncio.to_thread(
+            finish_gdewtf_operation, database, event_key, final_status,
+            None if result.get("ok") else f"{error or 'unknown_error'}:{detail}"[:700],
+        )
+    except Exception:
+        # The upstream response remains authoritative, but the journal must show
+        # an unfinished intent so an operator can reconcile it after a restart.
+        log.exception(
+            "Could not finalize GDE.WTF operation journal (action=%s key=%s status=%s)",
+            action, event_key, final_status,
+        )
+    if ambiguous:
+        result = {**result, "operation_uncertain": True}
+    return result
 
 
 def _clean(value: Any, default: str = "—") -> str:
