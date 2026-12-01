@@ -68,6 +68,16 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         self.assertIn("has_reply_target = reply_user is not None", body)
         self.assertIn("replied_user = reply_user", body)
 
+    def test_gdewtf_authorization_falls_back_to_directory_after_profile_lookup_timeout(self):
+        start = SOURCE.index("async def _gdewtf_authorize_locked")
+        end = SOURCE.index("async def _gdewtf_safe_answer", start)
+        body = SOURCE[start:end]
+        fallback = body.index('if transport_failure is not None and mod is None:')
+        self.assertIn('"GET", "/mods"', body[fallback:])
+        self.assertIn('_gdewtf_profile_matches_telegram(candidate, user_id, username)', body[fallback:])
+        self.assertIn('transport_failure = None', body[fallback:])
+        self.assertLess(fallback, body.index('if transport_failure is not None and mod is None:', fallback + 1))
+
     def test_gdewtf_auth_outage_is_reported_as_unverified_permissions_not_action_timeout(self):
         start = SOURCE.index("async def _gdewtf_authorize_locked")
         end = SOURCE.index("async def _gdewtf_safe_answer", start)
