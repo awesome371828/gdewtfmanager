@@ -836,6 +836,14 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn("ЕСТЬ В ПАНЕЛИ, НО НЕТ В МОДЕРСКОМ ЧАТЕ", audit_body)
         self.assertIn("неопределённые", audit_body)
 
+    def test_moderator_audit_database_reads_run_in_worker_threads(self):
+        start = self.source.index('if action in {"модеры", "сверка"}:')
+        end = self.source.index('if action in {"модераторы", "mods"}:', start)
+        audit_body = self.source[start:end]
+        self.assertIn("await asyncio.to_thread(load_audit_chat_page, table, offset)", audit_body)
+        self.assertIn("await asyncio.to_thread(", audit_body)
+        self.assertNotIn(".range(offset, offset + 999).execute()", audit_body)
+
     def test_controller_codes_match_the_configured_gdewtf_profiles(self):
         start = self.source.index("_GDEWTF_CONTROLLER_CODES =")
         end = self.source.index("_GDEWTF_CONTROLLER_TELEGRAM_IDS", start)
