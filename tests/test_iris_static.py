@@ -672,7 +672,7 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         )
         self.assertIn('message, action, rest[0], "/ban", body={"q": rest[0], "ban": False}', self.source)
         self.assertIn('request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0)', self.source)
-        self.assertIn('data = await _api("POST", "/warn/clear", body={"q": q})', self.source)
+        self.assertIn('data = await _gdewtf_write(message, action, q, "/warn/clear", body={"q": q})', self.source)
 
     def test_gdewtf_ban_and_unban_skip_target_prelookup_and_use_recovery_timeout(self):
         start = self.source.index("# Mutation endpoints resolve the supplied identifier themselves.")
