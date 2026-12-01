@@ -2141,7 +2141,10 @@ async def gdewtf_command(message: Message) -> None:
             remove_q = rest[0]
             data = await _gdewtf_write(
                 message, action, remove_q, "/mod/remove", body={"q": remove_q},
-                request_timeout=aiohttp.ClientTimeout(total=1.2, connect=0.5, sock_read=0.7),
+                # /mod/remove is a state-changing request. The previous 1.2s deadline
+                # produced avoidable ambiguous outcomes on ordinary upstream jitter.
+                # Match the bounded mutation budget used by ban/unban.
+                request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0),
             )
             # Never chain a second slow request inside the Telegram update handler.
             # A timed-out write has an ambiguous outcome; report it honestly and do
@@ -4407,8 +4410,11 @@ async def moderation_target(message: Message, command: str) -> tuple[int, str] |
     if message.from_user and target[0] != message.from_user.id:
         # Internal Pear ranks apply even when the actor is a Telegram administrator.
         # Only the real chat creator and configured bot owner are hierarchy overrides.
-        actor_member = await get_chat_member_cached(bot, message.chat.id, message.from_user.id)
-        actor_is_creator = bool(actor_member and actor_member.status == ChatMemberStatus.CREATOR) or message.from_user.id == OWNER_ID
+        if message.from_user.id == OWNER_ID:
+            actor_is_creator = True
+        else:
+            actor_member = await get_chat_member_cached(bot, message.chat.id, message.from_user.id)
+            actor_is_creator = bool(actor_member and actor_member.status == ChatMemberStatus.CREATOR)
         actor_rank, target_rank = await asyncio.gather(
             asyncio.to_thread(user_rank, message.chat.id, message.from_user.id),
             asyncio.to_thread(user_rank, message.chat.id, target[0]),
@@ -4446,7 +4452,13 @@ async def ensure_moderation_target_safe(
     if member.status == ChatMemberStatus.CREATOR:
         await message.answer("⛔ Нельзя применять это действие к создателю чата.")
         return False
-    target_rank = await asyncio.to_thread(user_rank, message.chat.id, target_id)
+    # Membership verification is a Telegram round trip; fetch the rank from
+    # PostgreSQL concurrently so the slower dependency determines the total,
+    # rather than paying both latencies serially.
+    member, target_rank = await asyncio.gather(
+        get_chat_member_cached(bot, message.chat.id, target_id),
+        asyncio.to_thread(user_rank, message.chat.id, target_id),
+    )
     if target_rank >= 5:
         await message.answer("⛔ Участники с рангом 5 защищены от модерации.")
         return False
