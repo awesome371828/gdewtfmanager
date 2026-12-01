@@ -1020,6 +1020,7 @@ async def _gdewtf_authorize(user_id: int, action: str, username: str | None = No
 async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | None = None) -> tuple[bool, str]:
     """Resolve identity quickly, caching only a successfully verified profile briefly."""
     mod: dict[str, Any] | None = None
+    cached_profile = False
     api_errors: list[str] = []
     transport_failure: dict[str, Any] | None = None
 
@@ -1030,6 +1031,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
         candidate = cached[1]
         if _gdewtf_profile_matches_telegram(candidate, user_id, username):
             mod = candidate
+            cached_profile = True
         else:
             _GDEWTF_ACCESS_CACHE.pop(user_id, None)
     elif cached:
@@ -1174,11 +1176,17 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
             "Привяжи Telegram к профилю модератора."
         )
 
-    rnd_response = await _api(
-        "GET", "/mod", params={"q": public_code},
-        request_timeout=aiohttp.ClientTimeout(total=0.8, connect=0.3, sock_read=0.5),
-    )
-    rnd_profile = rnd_response.get("mod") if rnd_response.get("ok") and isinstance(rnd_response.get("mod"), dict) else None
+    # A positive cache entry is stored only after the canonical RND lookup
+    # and Telegram identity verification below. Reuse it for its short TTL:
+    # re-fetching the same RND profile on every command defeated the cache.
+    if cached_profile:
+        rnd_profile = mod
+    else:
+        rnd_response = await _api(
+            "GET", "/mod", params={"q": public_code},
+            request_timeout=aiohttp.ClientTimeout(total=0.8, connect=0.3, sock_read=0.5),
+        )
+        rnd_profile = rnd_response.get("mod") if rnd_response.get("ok") and isinstance(rnd_response.get("mod"), dict) else None
     if not rnd_profile:
         log_gdewtf.warning(
             "GDE.WTF RND permission lookup failed: telegram_id=%s rnd=%s action=%s error=%s",
