@@ -1556,6 +1556,60 @@ async def gdewtf_command(message: Message) -> None:
                         return True, "username"
                 return False, ""
 
+            # Reverse direction: the panel directory can contain moderators who
+            # are not in this Telegram moderator chat. Query Telegram for every
+            # explicit Telegram ID supplied by the panel, not only people already
+            # observed in the bot's local chat history.
+            panel_only: list[str] = []
+            panel_ids: dict[int, dict[str, Any]] = {}
+            for mod in mods:
+                raw_id = next((
+                    mod.get(field) for field in (
+                        "tg_id", "telegram_id", "telegram_user_id",
+                        "telegramId", "telegramUserId", "user_id",
+                    ) if mod.get(field) is not None and str(mod.get(field)).strip().isdigit()
+                ), None)
+                if raw_id is None:
+                    continue
+                uid = int(raw_id)
+                if uid > 0:
+                    panel_ids.setdefault(uid, mod)
+
+            # Reuse the current-member checks already made above; query only
+            # panel identities not present in the known-chat candidate set.
+            panel_unknown = 0
+            panel_semaphore = asyncio.Semaphore(8)
+            async def verify_panel_member(uid: int, mod: dict[str, Any]) -> tuple[int, dict[str, Any], bool | None]:
+                if uid in known:
+                    return uid, mod, any(row.get("user_id") == uid for row in current)
+                async with panel_semaphore:
+                    try:
+                        member = await bot.get_chat_member(message.chat.id, uid)
+                        status = getattr(member, "status", None)
+                        return uid, mod, status not in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}
+                    except TelegramBadRequest as exc:
+                        err = str(exc).casefold()
+                        if any(marker in err for marker in ("user not found", "participant_id_invalid", "user_id_invalid", "participant not found")):
+                            return uid, mod, False
+                        return uid, mod, None
+                    except Exception:
+                        return uid, mod, None
+
+            panel_checks = await asyncio.gather(*(
+                verify_panel_member(uid, mod) for uid, mod in panel_ids.items()
+            ))
+            for uid, mod, is_member in panel_checks:
+                if is_member is False:
+                    display = str(mod.get("nick") or mod.get("name") or mod.get("username") or mod.get("pub") or "Без имени")
+                    pub = str(mod.get("pub") or mod.get("public_code") or mod.get("rnd_code") or mod.get("code") or "RND не указан")
+                    username = str(mod.get("username") or mod.get("telegram_username") or "").strip().lstrip("@")
+                    line = f"{_clean(display)} · <code>{_clean(pub)}</code> · <code>ID {uid}</code>"
+                    if username and re.fullmatch(r"[A-Za-z0-9_]{5,32}", username):
+                        line += f" · <code>@{_clean(username)}</code>"
+                    panel_only.append(line)
+                elif is_member is None:
+                    panel_unknown += 1
+
             in_project: list[str] = []
             not_in_project: list[str] = []
             uncertain: list[str] = []
@@ -1580,17 +1634,19 @@ async def gdewtf_command(message: Message) -> None:
                     body += f"\n…и ещё {len(rows) - limit}"
                 return f"\n\n<b>{title}: {len(rows)}</b>\n{body}"
             output = (
-                "🔎 <b>КТО В МОДЕРСКОЙ, НО НЕ МОДЕРАТОР GDE.WTF</b>\n"
+                "🔎 <b>СВЕРКА МОДЕРАТОРСКОЙ: TELEGRAM ↔ GDE.WTF</b>\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                f"Модераторов в проекте/API: <b>{len(mods)}</b>\n"
+                f"Модераторов в панели GDE.WTF: <b>{len(mods)}</b>\n"
                 f"Известных Telegram-пользователей проверено: <b>{len(known)}</b>\n"
-                f"Текущих участников подтверждено: <b>{len(current)}</b>\n"
-                f"Совпали с проектом: <b>{len(in_project)}</b>\n"
-                f"Кандидаты — нет в списке модераторов: <b>{len(not_in_project)}</b>\n"
-                f"Не удалось подтвердить членство: <b>{unknown_membership}</b>"
-                + section("🚩 В Telegram есть, в списке модераторов проекта не найден", not_in_project)
-                + section("✅ Найдены и в Telegram, и в проекте", in_project, 10)
-                + "\n\n<i>Важно: Telegram не предоставляет боту полный список обычных участников. Проверены участники, известные базе/истории бота, последние авторы сообщений, администраторы и автор команды. Если часть из 62 человек ещё не попадала в данные бота, она не попадёт в результат. Совпадение по username слабее ID; аккаунты MAX без связанного Telegram могут выглядеть как несовпадение.</i>"
+                f"Участников чата подтверждено: <b>{len(current)}</b>\n"
+                f"Совпали в обеих системах: <b>{len(in_project)}</b>\n"
+                f"В чате, но не в панели: <b>{len(not_in_project)}</b>\n"
+                f"В панели, но не в чате: <b>{len(panel_only)}</b>\n"
+                f"Не удалось проверить членство: <b>{unknown_membership + panel_unknown}</b>"
+                + section("🚩 ЕСТЬ В МОДЕРСКОМ ЧАТЕ, НО НЕТ В ПАНЕЛИ", not_in_project)
+                + section("🟠 ЕСТЬ В ПАНЕЛИ, НО НЕТ В МОДЕРСКОМ ЧАТЕ", panel_only)
+                + section("✅ ЕСТЬ И В ЧАТЕ, И В ПАНЕЛИ", in_project, 10)
+                + "\n\n<i>Ограничение Telegram: бот не может получить полный список всех обычных участников группы. Для стороны чата используются сохранённая история, последние авторы сообщений, администраторы и автор команды. Для стороны панели проверяются все модераторы, у которых API возвращает Telegram ID. Если у профиля нет Telegram ID или Telegram не отвечает на проверку, он попадёт в неопределённые, а не будет ошибочно объявлен отсутствующим.</i>"
             )
             await _gdewtf_safe_answer(message, output[:3900], parse_mode=ParseMode.HTML, disable_web_page_preview=True)
             return
