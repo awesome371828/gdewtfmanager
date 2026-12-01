@@ -790,11 +790,17 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn("Keep the short-lived /mods snapshot", auth)
 
     def test_external_api_latency_is_logged_without_retrying_ambiguous_writes(self):
-        api_start = self.source.index("async def _api(")
-        api_end = self.source.index("\ndef _clean(", api_start)
+        api_start = self.source.index("async def _api_request(")
+        api_end = self.source.index("# Coalesce concurrent identical GETs.", api_start)
         api = self.source[api_start:api_end]
         self.assertIn("request_started = time.monotonic()", api)
         self.assertIn("GDE.WTF API slow response", api)
+        write_start = self.source.index("async def _gdewtf_write(")
+        write_end = self.source.index("async def _gdewtf_mark_operation", write_start)
+        write = self.source[write_start:write_end]
+        self.assertIn('await _api("POST", path, body=body, request_timeout=request_timeout)', write)
+        self.assertIn('"uncertain"', write)
+        self.assertNotIn("retry", write.casefold())
         answer_start = self.source.index("async def _gdewtf_safe_answer")
         answer_end = self.source.index("# The GDE.WTF router", answer_start)
         answer = self.source[answer_start:answer_end]
