@@ -1242,6 +1242,9 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     else:
         rnd_response = await _api(
             "GET", "/mod", params={"q": public_code},
+            # The RND profile is the authoritative permission source. Do not
+            # serve a potentially stale cached snapshot for this security check.
+            skip_cache=True,
             request_timeout=aiohttp.ClientTimeout(total=1.35, connect=0.35, sock_read=1.0),
         )
         rnd_profile = rnd_response.get("mod") if rnd_response.get("ok") and isinstance(rnd_response.get("mod"), dict) else None
