@@ -831,8 +831,8 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         end = self.source.index("_GDEWTF_CONTROLLER_TELEGRAM_IDS", start)
         controller_config = self.source[start:end]
         self.assertIn('"RND-LJKD"', controller_config)
-        self.assertIn('"RND-8WVA"', controller_config)
-        self.assertNotIn('"RND-8VWA"', controller_config)
+        self.assertIn('"RND-8VWA"', controller_config)
+        self.assertNotIn('"RND-8WVA"', controller_config)
 
 if __name__ == "__main__":
     unittest.main()
