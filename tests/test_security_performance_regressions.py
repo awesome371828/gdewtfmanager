@@ -114,5 +114,32 @@ class SecurityAndPerformanceRegressions(unittest.TestCase):
         self.assertIn("Exiting with code 23", SOURCE)
 
 
+    def test_owner_moderation_skips_redundant_actor_lookup(self):
+        start = SOURCE.index("async def moderation_target(")
+        end = SOURCE.index("async def ensure_moderation_target_safe(", start)
+        body = SOURCE[start:end]
+        owner_branch = body.index("if message.from_user.id == OWNER_ID:")
+        self.assertIn("actor_is_creator = True", body[owner_branch:])
+        self.assertIn("target_rank = await asyncio.to_thread(user_rank", body[owner_branch:])
+        self.assertIn("actor_member, actor_rank, target_rank = await asyncio.gather(", body)
+        self.assertIn("get_chat_member_cached(bot, message.chat.id, message.from_user.id)", body)
+
+    def test_moderation_target_membership_and_rank_checks_are_parallel(self):
+        start = SOURCE.index("async def ensure_moderation_target_safe(")
+        end = SOURCE.index("async def check_mod(", start)
+        body = SOURCE[start:end]
+        self.assertIn("member, target_rank = await asyncio.gather(", body)
+        self.assertIn("get_chat_member_cached(bot, message.chat.id, target_id)", body)
+        self.assertIn("asyncio.to_thread(user_rank, message.chat.id, target_id)", body)
+        self.assertIn("if target_rank >= 5:", body)
+
+    def test_gde_moderator_removal_has_a_realistic_bounded_deadline(self):
+        start = SOURCE.index('elif action in {"снять", "modremove"}:')
+        end = SOURCE.index('elif action in {"бан", "ban"}:', start)
+        body = SOURCE[start:end]
+        self.assertIn("total=4.0, connect=0.8, sock_read=3.0", body)
+        self.assertNotIn("total=1.2", body)
+
+
 if __name__ == "__main__":
     unittest.main()
