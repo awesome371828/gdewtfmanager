@@ -1507,7 +1507,9 @@ async def gdewtf_command(message: Message) -> None:
                         return row, None
             verified = await asyncio.gather(*(verify_member(row) for row in known.values()))
             unknown_membership = 0
+            membership_by_id: dict[int, bool | None] = {}
             for row, is_current in verified:
+                membership_by_id[int(row["user_id"])] = is_current
                 if is_current is True:
                     current.append(row)
                 elif is_current is False:
@@ -1581,7 +1583,7 @@ async def gdewtf_command(message: Message) -> None:
             panel_semaphore = asyncio.Semaphore(8)
             async def verify_panel_member(uid: int, mod: dict[str, Any]) -> tuple[int, dict[str, Any], bool | None]:
                 if uid in known:
-                    return uid, mod, any(row.get("user_id") == uid for row in current)
+                    return uid, mod, membership_by_id.get(uid)
                 async with panel_semaphore:
                     try:
                         member = await bot.get_chat_member(message.chat.id, uid)
