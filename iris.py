@@ -3681,20 +3681,52 @@ async def resolve_target(message: Message, args: list[str]) -> tuple[int, str] |
         if any(candidate == user_name or candidate == first for candidate in candidates):
             return uid, display_name(uid, username, first_name, candidates[0])
 
-    rows = await asyncio.to_thread(db_rows, "bot_users", limit=1000, chat_id=message.chat.id)
-    for row in rows:
+    # Username targets are the hot path for moderation (e.g. "кик @name").
+    # The old implementation loaded up to 1,000 chat profiles for every cold
+    # username lookup, making a single command pay for a table scan and Python
+    # iteration. username_lower has a composite (chat_id, username_lower) index.
+    # Query it directly; keep the bounded name scan only for display-name aliases.
+    username_candidates = [
+        candidate for candidate in candidates
+        if re.fullmatch(r"[a-z0-9_]{5,32}", candidate, flags=re.I)
+    ]
+    for candidate in dict.fromkeys(username_candidates):
+        row = await asyncio.to_thread(
+            db_one, "bot_users", chat_id=message.chat.id, username_lower=candidate
+        )
+        if not row:
+            continue
         try:
             uid = int(row.get("user_id", 0) or 0)
         except (TypeError, ValueError):
             continue
-        if uid <= 0:
-            continue
-        username = str(row.get("username") or "")
-        first_name = str(row.get("first_name") or "")
-        user_name = username.lstrip("@").casefold()
-        first = first_name.casefold()
-        if any(candidate == user_name or candidate == first for candidate in candidates):
-            return uid, display_name(uid, username, first_name, candidates[0])
+        if uid > 0:
+            return uid, display_name(
+                uid, row.get("username"), row.get("first_name"), candidate
+            )
+
+    # Exact first-name matching is a legacy fallback only. It is not used for
+    # @username or plain username commands that have already been resolved.
+    name_candidates = [
+        candidate for candidate in candidates
+        if candidate not in username_candidates
+    ]
+    if name_candidates:
+        rows = await asyncio.to_thread(
+            db_rows, "bot_users", limit=1000, chat_id=message.chat.id
+        )
+        for row in rows:
+            try:
+                uid = int(row.get("user_id", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if uid <= 0:
+                continue
+            username = str(row.get("username") or "")
+            first_name = str(row.get("first_name") or "")
+            first = first_name.casefold()
+            if any(candidate == first for candidate in name_candidates):
+                return uid, display_name(uid, username, first_name, name_candidates[0])
 
     # Only use a replied-to user if no explicit target was supplied. Never
     # substitute the actor when the reply is to a bot or has no Telegram user.
