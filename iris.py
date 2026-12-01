@@ -1857,7 +1857,7 @@ async def gdewtf_command(message: Message) -> None:
             # Reason is optional in the command. The external API requires a
             # non-empty reason, so use a default only in the API payload.
             api_reason = reason or "Выдал варн"
-            data = await _api("POST", "/warn", body={"q": q, "reason": api_reason, "by": f"GDE.WTF / {message.from_user.id}"})
+            data = await _gdewtf_write(message, action, q, "/warn", body={"q": q, "reason": api_reason, "by": f"GDE.WTF / {message.from_user.id}"})
             if not data.get("ok") and data.get("error") == "api_unavailable" and data.get("detail") == "timeout":
                 _gdewtf_invalidate_api_cache()
                 verify = await _api(
@@ -1907,7 +1907,7 @@ async def gdewtf_command(message: Message) -> None:
             if visible_index < 1 or visible_index > len(warns):
                 await _gdewtf_safe_answer(message, f"Номер должен быть от 1 до {len(warns)}. Укажи <code>!варны {escape(str(q))}</code>.")
                 return
-            data = await _api("POST", "/warn/clear", body={"q": q, "index": visible_index - 1})
+            data = await _gdewtf_write(message, action, q, "/warn/clear", body={"q": q, "index": visible_index - 1})
         elif action in {"снятьварны", "снять-варны", "warnclear"}:
             if not rest:
                 await _gdewtf_safe_answer(message, "Формат: <code>!снятьварны @username</code> — снять все предупреждения.")
@@ -1922,17 +1922,17 @@ async def gdewtf_command(message: Message) -> None:
             if not warns and not int(profile.get("warns_count") or 0):
                 await _gdewtf_safe_answer(message, f"ℹ️ У <code>{_clean(profile.get('pub') or q)}</code> нет предупреждений — снимать нечего.")
                 return
-            data = await _api("POST", "/warn/clear", body={"q": q})
+            data = await _gdewtf_write(message, action, q, "/warn/clear", body={"q": q})
         elif action in {"ник", "nick"}:
             if len(rest) < 2:
                 await _gdewtf_safe_answer(message, "Формат: <code>!ник @username новый_ник</code> или <code>!ник @username -</code>")
                 return
-            data = await _api("POST", "/nick", body={"q": rest[0], "nick": "" if rest[1] == "-" else " ".join(rest[1:])})
+            data = await _gdewtf_write(message, action, rest[0], "/nick", body={"q": rest[0], "nick": "" if rest[1] == "-" else " ".join(rest[1:])})
         elif action in {"город", "city"}:
             if len(rest) < 2:
                 await _gdewtf_safe_answer(message, "Формат: <code>!город @username city_id</code> (для удаления укажи -)")
                 return
-            data = await _api("POST", "/city", body={"q": rest[0], "city": "" if rest[1] == "-" else rest[1]})
+            data = await _gdewtf_write(message, action, rest[0], "/city", body={"q": rest[0], "city": "" if rest[1] == "-" else rest[1]})
         elif action in {"амб", "amb", "модер", "модератор"}:
             if len(rest) < 2:
                 syntax = "!амб Омск" if action in {"амб", "amb"} else "!модер Тула"
@@ -1945,8 +1945,8 @@ async def gdewtf_command(message: Message) -> None:
             body = {"q": rest[0], "city": city_name, "perms": "Лента"}
             if action in {"амб", "amb"}:
                 body["amb"] = True
-            data = await _api(
-                "POST", "/mod/set", body=body,
+            data = await _gdewtf_write(
+                message, action, rest[0], "/mod/set", body=body,
                 request_timeout=aiohttp.ClientTimeout(total=2.5, connect=0.7, sock_read=1.8),
             )
         elif action in {"рег", "rgov", "регион", "региональный"}:
@@ -1992,14 +1992,14 @@ async def gdewtf_command(message: Message) -> None:
             if len(options) > 1:
                 permission_text = " ".join(options[1:])
                 body["perms"] = permission_text if permission_text.lower() in {"all", "full", "*", "лента", "старший"} else [p for p in re.split(r"[,; ]+", permission_text) if p]
-            data = await _api("POST", "/mod/set", body=body)
+            data = await _gdewtf_write(message, action, rest[0], "/mod/set", body=body)
         elif action in {"снять", "modremove"}:
             if not rest:
                 await _gdewtf_safe_answer(message, "Формат: <code>!снять @username</code>")
                 return
             remove_q = rest[0]
-            data = await _api(
-                "POST", "/mod/remove", body={"q": remove_q},
+            data = await _gdewtf_write(
+                message, action, remove_q, "/mod/remove", body={"q": remove_q},
                 request_timeout=aiohttp.ClientTimeout(total=1.2, connect=0.5, sock_read=0.7),
             )
             # Never chain a second slow request inside the Telegram update handler.
@@ -2017,8 +2017,8 @@ async def gdewtf_command(message: Message) -> None:
             body = {"q": rest[0], "ban": True}
             if len(rest) > 1:
                 body["reason"] = " ".join(rest[1:])
-            data = await _api(
-                "POST", "/ban", body=body,
+            data = await _gdewtf_write(
+                message, action, rest[0], "/ban", body=body,
                 request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0),
             )
         elif action in {"разбан", "unban", "анбан"}:
@@ -2027,8 +2027,8 @@ async def gdewtf_command(message: Message) -> None:
                 return
             # Send the original @username/RND-code straight to the API so the
             # server can unban even when the target is absent from /mods.
-            data = await _api(
-                "POST", "/ban", body={"q": rest[0], "ban": False},
+            data = await _gdewtf_write(
+                message, action, rest[0], "/ban", body={"q": rest[0], "ban": False},
                 request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0),
             )
         else:
