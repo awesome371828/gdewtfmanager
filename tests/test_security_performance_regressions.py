@@ -114,6 +114,18 @@ class SecurityAndPerformanceRegressions(unittest.TestCase):
         self.assertIn("Exiting with code 23", SOURCE)
 
 
+    def test_moderation_username_resolution_uses_composite_index(self):
+        start = SOURCE.index("async def resolve_target(")
+        end = SOURCE.index("def args_after_command(", start)
+        body = SOURCE[start:end]
+        self.assertIn('db_one, "bot_users", chat_id=message.chat.id, username_lower=candidate', body)
+        self.assertIn("username_lower has a composite (chat_id, username_lower) index", body)
+        self.assertNotIn(
+            'rows = await asyncio.to_thread(db_rows, "bot_users", limit=1000, chat_id=message.chat.id)\n    for row in rows:',
+            body,
+        )
+        self.assertIn("name_candidates", body)
+
     def test_owner_moderation_skips_redundant_actor_lookup(self):
         start = SOURCE.index("async def moderation_target(")
         end = SOURCE.index("async def ensure_moderation_target_safe(", start)
