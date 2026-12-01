@@ -4411,14 +4411,17 @@ async def moderation_target(message: Message, command: str) -> tuple[int, str] |
         # Internal Pear ranks apply even when the actor is a Telegram administrator.
         # Only the real chat creator and configured bot owner are hierarchy overrides.
         if message.from_user.id == OWNER_ID:
+            # The configured owner is an explicit hierarchy override; avoid an
+            # unnecessary Telegram membership lookup and actor-rank SQL query.
             actor_is_creator = True
+            target_rank = await asyncio.to_thread(user_rank, message.chat.id, target[0])
         else:
-            actor_member = await get_chat_member_cached(bot, message.chat.id, message.from_user.id)
+            actor_member, actor_rank, target_rank = await asyncio.gather(
+                get_chat_member_cached(bot, message.chat.id, message.from_user.id),
+                asyncio.to_thread(user_rank, message.chat.id, message.from_user.id),
+                asyncio.to_thread(user_rank, message.chat.id, target[0]),
+            )
             actor_is_creator = bool(actor_member and actor_member.status == ChatMemberStatus.CREATOR)
-        actor_rank, target_rank = await asyncio.gather(
-            asyncio.to_thread(user_rank, message.chat.id, message.from_user.id),
-            asyncio.to_thread(user_rank, message.chat.id, target[0]),
-        )
         if not actor_is_creator and target_rank > 0 and target_rank >= actor_rank:
             await message.answer("⛔ Нельзя модерировать участника с равным или более высоким внутренним рангом.")
             return None
@@ -4436,12 +4439,17 @@ async def ensure_moderation_target_safe(
     if target_id == OWNER_ID and actor_id != OWNER_ID:
         await message.answer("⛔ Нельзя применять это действие к владельцу бота.")
         return False
+    # Telegram membership and PostgreSQL rank are independent checks. Run them
+    # concurrently instead of adding their network/database latencies together.
     try:
-        member = await get_chat_member_cached(bot, message.chat.id, target_id)
+        member, target_rank = await asyncio.gather(
+            get_chat_member_cached(bot, message.chat.id, target_id),
+            asyncio.to_thread(user_rank, message.chat.id, target_id),
+        )
     except Exception:
         log.exception("Could not verify moderation target status chat=%s target=%s action=%s",
                       message.chat.id, target_id, action)
-        await message.answer("⚠️ Не удалось проверить статус участника. Ничего не применено; попробуй ещё раз.")
+        await message.answer("⚠️ Не удалось проверить статус или ранг участника. Ничего не применено; попробуй ещё раз.")
         return False
     if member is None:
         await message.answer("⚠️ Не удалось подтвердить, что участник состоит в чате. Ничего не применено; проверь ID и попробуй ещё раз.")
@@ -4452,21 +4460,13 @@ async def ensure_moderation_target_safe(
     if member.status == ChatMemberStatus.CREATOR:
         await message.answer("⛔ Нельзя применять это действие к создателю чата.")
         return False
-    # Membership verification is a Telegram round trip; fetch the rank from
-    # PostgreSQL concurrently so the slower dependency determines the total,
-    # rather than paying both latencies serially.
-    member, target_rank = await asyncio.gather(
-        get_chat_member_cached(bot, message.chat.id, target_id),
-        asyncio.to_thread(user_rank, message.chat.id, target_id),
-    )
     if target_rank >= 5:
         await message.answer("⛔ Участники с рангом 5 защищены от модерации.")
         return False
-    if protect_admins and member and member.status == ChatMemberStatus.ADMINISTRATOR:
+    if protect_admins and member.status == ChatMemberStatus.ADMINISTRATOR:
         await message.answer("⛔ Telegram не позволяет боту применять это действие к администратору чата.")
         return False
     return True
-
 
 async def check_mod(message: Message, min_rank: int = 2, require_restrict: bool = True) -> bool:
     if not await require_admin(message, min_rank=min_rank):
