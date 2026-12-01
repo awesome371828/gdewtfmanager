@@ -709,7 +709,13 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn("psycopg-pool>=3.2,<4.0", requirements)
         self.assertIn("from psycopg_pool import ConnectionPool", adapter)
         self.assertIn("min_size=3", adapter)
-        self.assertIn("max_size=max(8, min(24, configured_max))", adapter)
+        # Pool size is environment-configurable but clamped to a safe range.
+        # Keep the test aligned with the implementation instead of requiring
+        # an inline expression that would ignore POSTGRES_POOL_MAX_SIZE.
+        self.assertIn('bounded_env_int("POSTGRES_POOL_MAX_SIZE", 16, 8, 24)', adapter)
+        self.assertIn("configured_max = bounded_env_int", adapter)
+        self.assertIn("max_size=configured_max", adapter)
+        self.assertIn("timeout=1.5", adapter)
         self.assertIn("return self.pool.connection()", adapter)
         self.assertNotIn("return psycopg.connect(dsn, connect_timeout=4", adapter)
 
