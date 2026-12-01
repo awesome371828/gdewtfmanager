@@ -1110,7 +1110,10 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
 
     # Authorization must fail quickly when the external service is unhealthy;
     # the circuit breaker prevents every command from paying this timeout.
-    timeout = aiohttp.ClientTimeout(total=0.65, connect=0.3, sock_read=0.45)
+    # A sub-second auth deadline caused false denials on ordinary upstream jitter.
+    # Cache/coalescing keeps the common path fast; allow one bounded 1.25s lookup
+    # rather than making healthy but briefly busy profiles appear unlinked.
+    timeout = aiohttp.ClientTimeout(total=1.25, connect=0.35, sock_read=0.9)
 
     async def lookup(query: str) -> dict[str, Any]:
         # Reuse the short positive GET cache. Evicting /mod before every lookup
@@ -1239,7 +1242,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     else:
         rnd_response = await _api(
             "GET", "/mod", params={"q": public_code},
-            request_timeout=aiohttp.ClientTimeout(total=0.8, connect=0.3, sock_read=0.5),
+            request_timeout=aiohttp.ClientTimeout(total=1.35, connect=0.35, sock_read=1.0),
         )
         rnd_profile = rnd_response.get("mod") if rnd_response.get("ok") and isinstance(rnd_response.get("mod"), dict) else None
     if not rnd_profile:
