@@ -36,14 +36,18 @@ commands. The PostgreSQL test is skipped unless an isolated test DSN is set.
 
 ## Delivery semantics and ambiguous GDE.WTF writes
 
-Telegram update IDs are persisted before handler execution. Completed and
-interrupted updates are not replayed blindly. An interrupted operation can have
-reached the remote service even if the response was lost.
+Telegram update IDs are claimed in public.bot_telegram_updates before handler
+execution. Completed and interrupted updates are not replayed blindly. The
+reliability migration is a startup prerequisite: the bot does not begin polling
+if the persistent deduplication table cannot be created or checked.
 
-The existing bot_gdewtf_sync_outbox table is an intent journal, not a remote
-idempotency guarantee. GDE.WTF's documented API does not expose a confirmed
-idempotency-key parameter. Therefore a timed-out POST must be recorded as
-uncertain and reconciled against an authoritative remote read before any
+Every GDE.WTF POST is first claimed in public.bot_gdewtf_operation_journal with
+a stable Telegram chat/message/action key. Confirmed responses are recorded as
+succeeded/failed. Timeouts, connection loss, server errors, and process
+interruption are recorded as uncertain. The journal is an audit/idempotency
+guard on the bot side, not a remote idempotency guarantee. GDE.WTF's documented
+API does not expose a confirmed idempotency-key parameter. An uncertain write
+must be reconciled against an authoritative remote read before any
 operator-approved retry. Do not auto-replay warn/ban/unban/remove requests.
 
 ## Latency profiling
