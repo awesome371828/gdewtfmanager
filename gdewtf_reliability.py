@@ -9,6 +9,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime, timezone
+
+from psycopg.types.json import Jsonb
 from typing import Any
 
 from aiogram import BaseMiddleware
@@ -92,7 +95,7 @@ class PersistentUpdateDeduplicationMiddleware(BaseMiddleware):
 
     def _finish(self, update_id: int, status: str, error: str | None = None) -> None:
         self.database.table("bot_telegram_updates").update({
-            "status": status, "last_error": error, "updated_at": "now()",
+            "status": status, "last_error": error, "updated_at": datetime.now(timezone.utc),
         }).eq("update_id", int(update_id)).execute()
 
     async def __call__(self, handler, event, data):
@@ -131,7 +134,7 @@ def begin_gdewtf_operation(database: Any, *, event_key: str, chat_id: int,
                    ON CONFLICT (event_key) DO NOTHING
                    RETURNING event_key""",
                 (event_key, int(chat_id), int(message_id), int(actor_id),
-                 str(action)[:80], str(target)[:200], request_payload),
+                 str(action)[:80], str(target)[:200], Jsonb(request_payload)),
             )
             return cursor.fetchone() is not None
 
