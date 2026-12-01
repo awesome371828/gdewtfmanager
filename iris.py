@@ -1172,6 +1172,36 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
                     mod = candidate
                     break
 
+    # If the indexed /mod lookup times out, try the independent /mods directory
+    # once before denying the command. Some API deployments have a slow single-
+    # profile route while the directory route remains healthy. Identity is still
+    # matched against the Telegram ID/username, then the canonical RND profile
+    # below is fetched and checked as the sole permission source.
+    if transport_failure is not None and mod is None:
+        directory = await _api(
+            "GET", "/mods",
+            request_timeout=aiohttp.ClientTimeout(total=3.0, connect=0.8, sock_read=2.2),
+        )
+        if directory.get("ok"):
+            entries = _gdewtf_extract_mods(directory)
+            mod = next(
+                (
+                    candidate for candidate in entries
+                    if isinstance(candidate, dict)
+                    and _gdewtf_profile_matches_telegram(candidate, user_id, username)
+                ),
+                None,
+            )
+            # A healthy directory response is a definitive identity lookup,
+            # even if it confirms that this Telegram account is not linked.
+            transport_failure = None
+        else:
+            log_gdewtf.warning(
+                "GDE.WTF authorization directory fallback failed: telegram_id=%s action=%s "
+                "error=%s detail=%s",
+                user_id, action, directory.get("error"), directory.get("detail"),
+            )
+
     if transport_failure is not None and mod is None:
         log_gdewtf.warning(
             "GDE.WTF authorization lookup unavailable: telegram_id=%s action=%s errors=%s",
