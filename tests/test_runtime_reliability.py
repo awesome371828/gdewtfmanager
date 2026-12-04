@@ -74,7 +74,9 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         body = SOURCE[start:end]
         self.assertIn("total=1.25", body)
         self.assertIn("A transport failure is not a definitive identity miss", body)
-        self.assertNotIn('if transport_failure is not None and mod is None:', body)
+        self.assertEqual(body.count('if transport_failure is not None and mod is None:'), 1)
+        self.assertIn('if mod is None and transport_failure is None:', body)
+        self.assertNotIn("authorization directory fallback failed", body)
 
     def test_gdewtf_auth_outage_is_reported_as_unverified_permissions_not_action_timeout(self):
         start = SOURCE.index("async def _gdewtf_authorize_locked")
@@ -311,16 +313,15 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         self.assertIn('city_name = " ".join(rest[1:]).strip()', body)
         self.assertIn('"city": city_name', body)
 
-    def test_region_assignment_reports_directory_outage_without_claiming_permission_denial(self):
+    def test_region_assignment_falls_back_to_api_validation_without_city_directory(self):
         start = SOURCE.index('elif action in {"рег", "rgov"')
         end = SOURCE.index('elif action in {"назначить", "modset"}:', start)
         body = SOURCE[start:end]
-        self.assertIn('region_data.get("error") == "api_unavailable"', body)
-        self.assertIn("Региональное назначение НЕ выполнено", body)
-        self.assertIn("сбой внешнего api", body.casefold())
-        self.assertIn("Assigning region without city-directory enrichment", SOURCE)
+        self.assertIn('region_data.get("error") in {"directory_loading", "api_unavailable"}', body)
+        self.assertIn("Assigning region without city-directory enrichment", body)
         self.assertIn('region = region_name', body)
         self.assertIn('region_city_ids = []', body)
+        self.assertIn('"POST", "/mod/set", body=body', body)
 
 if __name__ == "__main__":
     unittest.main()
