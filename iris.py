@@ -2068,7 +2068,11 @@ async def gdewtf_command(message: Message) -> None:
         if action in {"города", "cities"}:
             cities, data = await _gdewtf_city_directory()
             if not data.get("ok"):
-                await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
+                if data.get("error") == "directory_loading":
+                    detail = "Справочник городов загружается в фоне. Повтори команду через 5–10 секунд."
+                else:
+                    detail = _error_text(data)
+                await _gdewtf_safe_answer(message, "⚠️ " + detail)
                 return
             rows = []
             for city in cities[:100]:
@@ -2228,11 +2232,16 @@ async def gdewtf_command(message: Message) -> None:
             if region is None:
                 if region_data.get("error") == "region_not_found":
                     detail = f"Регион «{_clean(region_name)}» отсутствует в справочнике GDE.WTF. Проверь <code>!города</code>."
+                elif region_data.get("error") == "directory_loading":
+                    detail = (
+                        "Загружаю справочник городов GDE.WTF в фоне. "
+                        "Команда пока не выполнена — повтори её через 5–10 секунд."
+                    )
                 elif region_data.get("error") == "api_unavailable":
                     detail = (
-                        "Справочник городов GDE.WTF сейчас не отвечает. "
-                        "Региональное назначение НЕ выполнено. Это сбой внешнего API, "
-                        "а не ошибка прав. Повтори команду после восстановления GDE.WTF."
+                        "Справочник городов GDE.WTF сейчас недоступен. "
+                        "Обновление идёт в фоне; региональное назначение НЕ выполнено. "
+                        "Повтори команду после завершения загрузки."
                     )
                 else:
                     detail = _error_text(region_data)
