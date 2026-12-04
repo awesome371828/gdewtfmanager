@@ -928,20 +928,84 @@ def _gdewtf_extract_city_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
     return [row for row in candidates if isinstance(row, dict)]
 
 
-async def _gdewtf_city_directory() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Read the complete GDE.WTF directory; tolerate slow upstream and reuse stale data."""
+# The city directory is a shared read snapshot. Never make a Telegram handler
+# wait for this slow external endpoint: refresh it in the background and serve
+# the last known complete snapshot while the upstream is degraded.
+_GDEWTF_CITY_DIRECTORY_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_GDEWTF_CITY_DIRECTORY_TASK: asyncio.Task | None = None
+_GDEWTF_CITY_DIRECTORY_LOCK = asyncio.Lock()
+_GDEWTF_CITY_DIRECTORY_MAX_STALE = 86400.0
+
+
+async def _gdewtf_refresh_city_directory() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    global _GDEWTF_CITY_DIRECTORY_CACHE
     data = await _api(
         "GET", "/cities",
-        # This is a large reference dataset; a 1.5s deadline caused repeated
-        # timeouts in production. Keep the longer budget isolated to this GET.
         request_timeout=aiohttp.ClientTimeout(total=8.0, connect=1.0, sock_read=6.5),
     )
     if not data.get("ok"):
+        cached = _GDEWTF_CITY_DIRECTORY_CACHE
+        if cached and time.monotonic() - cached[0] <= _GDEWTF_CITY_DIRECTORY_MAX_STALE:
+            return cached[1], {"ok": True, "cities": cached[1], "city_count": len(cached[1]), "stale_cache": True}
         return [], data
     cities = _gdewtf_extract_city_rows(data)
     if not cities:
         return [], {"ok": False, "error": "invalid_api_response", "detail": "cities_missing_or_empty"}
+    _GDEWTF_CITY_DIRECTORY_CACHE = (time.monotonic(), cities)
     return cities, {**data, "cities": cities, "city_count": len(cities)}
+
+
+async def _gdewtf_city_directory_refresh_task() -> None:
+    global _GDEWTF_CITY_DIRECTORY_TASK
+    try:
+        cities, data = await _gdewtf_refresh_city_directory()
+        if data.get("ok"):
+            log_gdewtf.info(
+                "GDE.WTF city directory ready: %s cities%s",
+                len(cities), " (stale snapshot)" if data.get("stale_cache") else "",
+            )
+        else:
+            log_gdewtf.warning(
+                "GDE.WTF city directory refresh failed: %s",
+                data.get("detail") or data.get("error") or "unknown_error",
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log_gdewtf.exception("Unexpected GDE.WTF city directory refresh failure")
+    finally:
+        _GDEWTF_CITY_DIRECTORY_TASK = None
+
+
+async def _gdewtf_city_directory() -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return a local snapshot immediately; trigger a non-blocking refresh if needed."""
+    global _GDEWTF_CITY_DIRECTORY_TASK
+    cached = _GDEWTF_CITY_DIRECTORY_CACHE
+    now = time.monotonic()
+    if cached and now - cached[0] <= _GDEWTF_CITY_DIRECTORY_MAX_STALE:
+        age = now - cached[0]
+        if age >= 900.0 and _GDEWTF_CITY_DIRECTORY_TASK is None:
+            async with _GDEWTF_CITY_DIRECTORY_LOCK:
+                if _GDEWTF_CITY_DIRECTORY_TASK is None:
+                    _GDEWTF_CITY_DIRECTORY_TASK = asyncio.create_task(
+                        _gdewtf_city_directory_refresh_task(),
+                        name="gdewtf-city-directory-refresh",
+                    )
+        result = {
+            "ok": True, "cities": cached[1], "city_count": len(cached[1]),
+            "stale_cache": age >= 900.0,
+        }
+        return cached[1], result
+
+    async with _GDEWTF_CITY_DIRECTORY_LOCK:
+        if _GDEWTF_CITY_DIRECTORY_TASK is None:
+            _GDEWTF_CITY_DIRECTORY_TASK = asyncio.create_task(
+                _gdewtf_city_directory_refresh_task(),
+                name="gdewtf-city-directory-refresh",
+            )
+    # Cold start: tell the command to retry shortly instead of holding the
+    # update open for eight seconds. The background task fills the snapshot.
+    return [], {"ok": False, "error": "directory_loading", "detail": "refresh_started"}
 
 
 async def _gdewtf_resolve_city_name(value: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
