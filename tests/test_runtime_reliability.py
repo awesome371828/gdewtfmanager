@@ -74,8 +74,9 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         body = SOURCE[start:end]
         failure_guard = body.index('if str(last.get("error") or "") in {"api_unavailable", "unauthorized", "invalid_api_response", "circuit_open"}:')
         immediate_return = body.index("return None, last", failure_guard)
+        definitive_miss_fallback = body.index("# API versions may support only one identifier type", failure_guard)
         self.assertGreater(immediate_return, failure_guard)
-        self.assertLess(failure_guard, body.index("return None, last"))
+        self.assertLess(immediate_return, definitive_miss_fallback)
         self.assertIn("second request only repeats the same upstream timeout", body)
 
     def test_gdewtf_authorization_does_not_chain_directory_request_after_timeout(self):
