@@ -10327,7 +10327,7 @@ async def gather_cmd(message: Message) -> None:
 
 async def run_forever() -> None:
     """Restart after transient failures, but exit cleanly on host SIGTERM/SIGINT."""
-    global bot, _API_SESSION, _SHUTDOWN_EVENT
+    global bot, _API_SESSION, _SHUTDOWN_EVENT, _GDEWTF_CITY_DIRECTORY_TASK
     # PostgreSQL's Python SDK is synchronous, so handlers use asyncio.to_thread().
     # On a 4-vCPU host Python's default executor may have only 8 workers; a burst
     # of DB-backed commands can queue behind slow network I/O and inflate latency.
@@ -10399,6 +10399,10 @@ async def run_forever() -> None:
             delay = min(60.0, 2.0 ** min(failures, 5))
             log.exception("Bot main loop crashed; restarting in %.0fs", delay)
         finally:
+            if _GDEWTF_CITY_DIRECTORY_TASK is not None and not _GDEWTF_CITY_DIRECTORY_TASK.done():
+                _GDEWTF_CITY_DIRECTORY_TASK.cancel()
+                await asyncio.gather(_GDEWTF_CITY_DIRECTORY_TASK, return_exceptions=True)
+            _GDEWTF_CITY_DIRECTORY_TASK = None
             try:
                 if _API_SESSION is not None and not _API_SESSION.closed:
                     await _API_SESSION.close()
