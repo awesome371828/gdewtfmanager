@@ -9319,8 +9319,8 @@ async def _configure_telegram_menu(
 
 
 async def main() -> None:
-    global _SCHEMA_PROBLEMS
-    log.info("GDE.WTF build tag: gdewtf-resilience-rnd-bidirectional-20261201-r1")
+    global _SCHEMA_PROBLEMS, _GDEWTF_CITY_DIRECTORY_TASK
+    log.info("GDE.WTF build tag: gdewtf-city-swr-20261204-r1")
     # Do not change Telegram bot profile fields on every process start. Telegram
     # rate-limits setMyName/setMyDescription; branding should be configured once
     # manually, not repeated during host restarts/deployments.
@@ -9494,6 +9494,14 @@ async def main() -> None:
                 if _SHUTDOWN_EVENT is not None and _SHUTDOWN_EVENT.is_set():
                     log.info("Shutdown requested before polling; skipping startup of long polling")
                     return
+                # Warm the complete city/region directory before the first
+                # moderator command. This is deliberately detached from polling.
+                if _GDEWTF_CITY_DIRECTORY_TASK is None:
+                    _GDEWTF_CITY_DIRECTORY_TASK = asyncio.create_task(
+                        _gdewtf_city_directory_refresh_task(),
+                        name="gdewtf-city-directory-startup-refresh",
+                    )
+                    log.info("Started background GDE.WTF city directory warm-up")
                 await dp.start_polling(
                     bot,
                     allowed_updates=dp.resolve_used_update_types(),
