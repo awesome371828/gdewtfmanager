@@ -874,11 +874,12 @@ async def _gdewtf_resolve_mod(query: str) -> tuple[dict[str, Any] | None, dict[s
         candidate = last.get("mod") if isinstance(last.get("mod"), dict) else None
         if last.get("ok") and candidate:
             return candidate, last
+        # A transport/authentication failure is not a definitive miss. Stop
+        # immediately instead of trying another spelling of the same identity;
+        # that second request only repeats the same upstream timeout.
+        if str(last.get("error") or "") in {"api_unavailable", "unauthorized", "invalid_api_response", "circuit_open"}:
+            return None, last
 
-    # A transport/authentication failure is not a definitive miss. Do not
-    # compound an upstream timeout with a second directory request.
-    if str(last.get("error") or "") in {"api_unavailable", "unauthorized", "invalid_api_response", "circuit_open"}:
-        return None, last
 
     # API versions may support only one identifier type on /mod. Search the
     # complete directory and compare all known identity fields locally.
