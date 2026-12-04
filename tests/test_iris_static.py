@@ -572,7 +572,10 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn("не возвращает общее число всех участников", self.source)
         self.assertNotIn('for endpoint in ("/stats", "/people", "/users")', self.source)
         self.assertIn("before_mod = resolved_target_profile if isinstance(resolved_target_profile, dict) else {}", self.source)
-        self.assertIn("request_timeout=aiohttp.ClientTimeout(total=1.5, connect=0.5, sock_read=1.0)", self.source)
+        self.assertIn("request_timeout=aiohttp.ClientTimeout(total=8.0, connect=1.0, sock_read=6.5)", self.source)
+        self.assertIn("def _gdewtf_extract_city_rows(", self.source)
+        self.assertIn('("cities", "items", "results", "locations", "towns")', self.source)
+        self.assertIn('city.get("region_name") or city.get("oblast")', self.source)
 
     def test_gdewtf_panel_edits_existing_message_and_uses_api_membership(self):
         start = self.source.index("async def _gdewtf_authorize(")
@@ -758,7 +761,8 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn("_TIMEOUT = aiohttp.ClientTimeout(total=4.0, connect=1.0, sock_read=3.0)", self.source)
         self.assertIn("def _gdewtf_stale_read(", self.source)
         self.assertIn('path not in {"/mods", "/cities"}', self.source)
-        self.assertIn('max_age = 30.0 if path == "/mods" else 300.0', self.source)
+        self.assertIn('max_age = 30.0 if path == "/mods" else 86400.0', self.source)
+        self.assertIn('"/cities": 900.0', self.source)
         self.assertIn('stale = _gdewtf_stale_read(cache_key, normalized_path)', self.source)
         # Locate helpers structurally instead of relying on exact blank lines
         # or the textual spelling of async function declarations.
