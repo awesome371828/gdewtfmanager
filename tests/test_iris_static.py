@@ -874,5 +874,22 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn('"RND-8VWA"', controller_config)
         self.assertNotIn('"RND-8WVA"', controller_config)
 
+
+    def test_city_directory_refresh_never_blocks_telegram_handlers(self):
+        self.assertIn("_GDEWTF_CITY_DIRECTORY_CACHE", self.source)
+        self.assertIn("_GDEWTF_CITY_DIRECTORY_MAX_STALE = 86400.0", self.source)
+        refresh_start = self.source.index("async def _gdewtf_refresh_city_directory")
+        task_start = self.source.index("async def _gdewtf_city_directory_refresh_task", refresh_start)
+        directory_start = self.source.index("async def _gdewtf_city_directory()", task_start)
+        resolver_start = self.source.index("async def _gdewtf_resolve_city_name", directory_start)
+        directory = self.source[directory_start:resolver_start]
+        self.assertIn("asyncio.create_task(", directory)
+        self.assertIn('"error": "directory_loading"', directory)
+        self.assertNotIn("await _api(", directory)
+        self.assertIn("GDE.WTF city directory ready", self.source)
+        self.assertIn("Справочник городов загружается в фоне", self.source)
+        self.assertIn("Загружаю справочник городов GDE.WTF в фоне", self.source)
+
+
 if __name__ == "__main__":
     unittest.main()
