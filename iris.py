@@ -2044,7 +2044,7 @@ async def gdewtf_command(message: Message) -> None:
             cities, data = await _gdewtf_city_directory()
             if not data.get("ok"):
                 if data.get("error") == "directory_loading":
-                    detail = "Справочник городов загружается в фоне. Повтори команду через 5–10 секунд."
+                    detail = "Загружаю справочник городов GDE.WTF в фоне. Справочник городов загружается в фоне — повтори команду через 5–10 секунд."
                 else:
                     detail = _error_text(data)
                 await _gdewtf_safe_answer(message, "⚠️ " + detail)
