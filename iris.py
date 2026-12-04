@@ -2002,12 +2002,12 @@ async def gdewtf_command(message: Message) -> None:
             return
 
         if action in {"города", "cities"}:
-            data = await _api("GET", "/cities")
+            cities, data = await _gdewtf_city_directory()
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
                 return
             rows = []
-            for city in (data.get("cities") or [])[:100]:
+            for city in cities[:100]:
                 if isinstance(city, dict):
                     rows.append(f"• <b>{_clean(city.get('name'))}</b> — <code>{_clean(city.get('id'))}</code> · регион: {_clean(city.get('region'))} · команда: {_clean(city.get('team', 0))}")
             await _gdewtf_safe_answer(message, f"🌐 <b>Города GDE.WTF · {len(data.get('cities') or [])}</b>\n\n" + ("\n".join(rows) or "Список пуст.")[:3700])
@@ -2363,11 +2363,10 @@ async def gdewtf_panel_callback(callback: CallbackQuery) -> None:
                     reply_markup=_gdewtf_panel_keyboard(),
                 )
         elif key == "cities":
-            data = await _api("GET", "/cities")
+            cities, data = await _gdewtf_city_directory()
             if not data.get("ok"):
                 await callback.message.edit_text("⚠️ " + _error_text(data), reply_markup=_gdewtf_panel_keyboard())
             else:
-                cities = [c for c in (data.get("cities") or []) if isinstance(c, dict)]
                 rows = [f"• <b>{_clean(c.get('name'))}</b> · <code>{_clean(c.get('id'))}</code> · команда: {_clean(c.get('team', 0))}" for c in cities[:70]]
                 await callback.message.edit_text(
                     f"🏙 <b>Города GDE.WTF · {len(cities)}</b>\n\n" + ("\n".join(rows) or "Список пуст.")[:3600],
