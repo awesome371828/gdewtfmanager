@@ -68,6 +68,17 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         self.assertIn("has_reply_target = reply_user is not None", body)
         self.assertIn("replied_user = reply_user", body)
 
+    def test_moderator_resolver_stops_after_first_transport_failure(self):
+        start = SOURCE.index("async def _gdewtf_resolve_mod(")
+        end = SOURCE.index("def _gdewtf_location_key(", start)
+        body = SOURCE[start:end]
+        failure_guard = body.index('if str(last.get("error") or "") in {"api_unavailable", "unauthorized", "invalid_api_response", "circuit_open"}:')
+        immediate_return = body.index("return None, last", failure_guard)
+        next_variant = body.index("for variant in variants:", 0)
+        self.assertGreater(immediate_return, failure_guard)
+        self.assertLess(failure_guard, body.index("return None, last"))
+        self.assertIn("second request only repeats the same upstream timeout", body)
+
     def test_gdewtf_authorization_does_not_chain_directory_request_after_timeout(self):
         start = SOURCE.index("async def _gdewtf_authorize_locked")
         end = SOURCE.index("async def _gdewtf_safe_answer", start)
