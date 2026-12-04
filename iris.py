@@ -2154,7 +2154,12 @@ async def gdewtf_command(message: Message) -> None:
             if len(rest) < 2:
                 await _gdewtf_safe_answer(message, "Формат: <code>!рег @username Ростовская область</code> или ответь на сообщение: <code>!рег Ростовская область</code>.")
                 return
-            region_name = " ".join(rest[1:]) if action == "рег" else rest[1]
+            # Both !рег and legacy !rgov accept multi-word region names.
+            # A trailing comma/semicolon-separated token remains the optional city list.
+            region_parts = rest[1:]
+            if action != "рег" and len(region_parts) > 1 and re.search(r"[,;]", region_parts[-1]):
+                region_parts = region_parts[:-1]
+            region_name = " ".join(region_parts).strip()
             region, region_city_ids, region_data = await _gdewtf_resolve_region_name(region_name)
             if region is None:
                 if region_data.get("error") == "region_not_found":
