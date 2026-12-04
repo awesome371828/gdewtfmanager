@@ -74,7 +74,6 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         body = SOURCE[start:end]
         failure_guard = body.index('if str(last.get("error") or "") in {"api_unavailable", "unauthorized", "invalid_api_response", "circuit_open"}:')
         immediate_return = body.index("return None, last", failure_guard)
-        next_variant = body.index("for variant in variants:", 0)
         self.assertGreater(immediate_return, failure_guard)
         self.assertLess(failure_guard, body.index("return None, last"))
         self.assertIn("second request only repeats the same upstream timeout", body)
