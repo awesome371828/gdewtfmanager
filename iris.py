@@ -1266,35 +1266,9 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
                     mod = candidate
                     break
 
-    # If the indexed /mod lookup times out, try the independent /mods directory
-    # once before denying the command. Some API deployments have a slow single-
-    # profile route while the directory route remains healthy. Identity is still
-    # matched against the Telegram ID/username, then the canonical RND profile
-    # below is fetched and checked as the sole permission source.
-    if transport_failure is not None and mod is None:
-        directory = await _api(
-            "GET", "/mods",
-            request_timeout=aiohttp.ClientTimeout(total=3.0, connect=0.8, sock_read=2.2),
-        )
-        if directory.get("ok"):
-            entries = _gdewtf_extract_mods(directory)
-            mod = next(
-                (
-                    candidate for candidate in entries
-                    if isinstance(candidate, dict)
-                    and _gdewtf_profile_matches_telegram(candidate, user_id, username)
-                ),
-                None,
-            )
-            # A healthy directory response is a definitive identity lookup,
-            # even if it confirms that this Telegram account is not linked.
-            transport_failure = None
-        else:
-            log_gdewtf.warning(
-                "GDE.WTF authorization directory fallback failed: telegram_id=%s action=%s "
-                "error=%s detail=%s",
-                user_id, action, directory.get("error"), directory.get("detail"),
-            )
+    # A transport failure is not a definitive identity miss. Do not chain
+    # another external request after a timeout: fail closed within the bounded
+    # profile lookup deadline and let the next command retry after recovery.
 
     if transport_failure is not None and mod is None:
         log_gdewtf.warning(
@@ -2232,21 +2206,21 @@ async def gdewtf_command(message: Message) -> None:
             if region is None:
                 if region_data.get("error") == "region_not_found":
                     detail = f"Регион «{_clean(region_name)}» отсутствует в справочнике GDE.WTF. Проверь <code>!города</code>."
-                elif region_data.get("error") == "directory_loading":
-                    detail = (
-                        "Загружаю справочник городов GDE.WTF в фоне. "
-                        "Команда пока не выполнена — повтори её через 5–10 секунд."
-                    )
-                elif region_data.get("error") == "api_unavailable":
-                    detail = (
-                        "Сбой внешнего API: справочник городов GDE.WTF сейчас недоступен. "
-                        "Обновление идёт в фоне; Региональное назначение НЕ выполнено. "
-                        "Повтори команду после завершения загрузки."
+                    await _gdewtf_safe_answer(message, "⚠️ " + detail)
+                    return
+                if region_data.get("error") in {"directory_loading", "api_unavailable"}:
+                    # The directory is an enrichment source, not an authorization
+                    # dependency. Let GDE.WTF validate the supplied region name;
+                    # never hold !рег open waiting for the slow /cities endpoint.
+                    region = region_name
+                    region_city_ids = []
+                    log_gdewtf.warning(
+                        "Assigning region without city-directory enrichment: region=%r directory_error=%s",
+                        region_name, region_data.get("error"),
                     )
                 else:
-                    detail = _error_text(region_data)
-                await _gdewtf_safe_answer(message, "⚠️ " + detail)
-                return
+                    await _gdewtf_safe_answer(message, "⚠️ " + _error_text(region_data))
+                    return
             body = {"q": rest[0], "rgov": True, "region": region, "perms": "Старший"}
             if action == "рег":
                 if region_city_ids:
