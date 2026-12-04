@@ -576,6 +576,8 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn("def _gdewtf_extract_city_rows(", self.source)
         self.assertIn('("cities", "items", "results", "locations", "towns")', self.source)
         self.assertIn('city.get("region_name") or city.get("oblast")', self.source)
+        self.assertIn('region_name = " ".join(region_parts).strip()', self.source)
+        self.assertIn('re.search(r"[,;]", region_parts[-1])', self.source)
 
     def test_gdewtf_panel_edits_existing_message_and_uses_api_membership(self):
         start = self.source.index("async def _gdewtf_authorize(")
