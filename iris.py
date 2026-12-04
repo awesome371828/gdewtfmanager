@@ -130,7 +130,7 @@ _SHUTDOWN_EVENT: asyncio.Event | None = None
 # Short TTL cache for idempotent reads: prevents bursts of identical API
 # requests from piling up behind network latency. Mutation responses invalidate it.
 _GDEWTF_API_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
-_GDEWTF_API_CACHE_TTL = {"/mods": 4.0, "/cities": 30.0, "/ping": 2.0, "/mod": 10.0}
+_GDEWTF_API_CACHE_TTL = {"/mods": 4.0, "/cities": 900.0, "/ping": 2.0, "/mod": 10.0}
 _GDEWTF_API_CACHE_LOCK = asyncio.Lock()
 
 
@@ -203,7 +203,7 @@ def _gdewtf_stale_read(
     cached = _GDEWTF_API_CACHE.get(cache_key)
     if cached is None:
         return None
-    max_age = 30.0 if path == "/mods" else 300.0
+    max_age = 30.0 if path == "/mods" else 86400.0
     age = time.monotonic() - cached[0]
     if age > max_age or not cached[1].get("ok"):
         return None
@@ -909,18 +909,39 @@ def _gdewtf_location_key(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value or "").strip().casefold().replace("ё", "е"))
 
 
+def _gdewtf_extract_city_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Normalize common GDE.WTF directory response envelopes without dropping rows."""
+    candidates: list[Any] = []
+    for key in ("cities", "items", "results", "locations", "towns"):
+        value = data.get(key)
+        if isinstance(value, list):
+            candidates = value
+            break
+        if isinstance(value, dict):
+            for nested_key in ("cities", "items", "results", "locations"):
+                nested = value.get(nested_key)
+                if isinstance(nested, list):
+                    candidates = nested
+                    break
+            if candidates:
+                break
+    return [row for row in candidates if isinstance(row, dict)]
+
+
 async def _gdewtf_city_directory() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Read the cached GDE.WTF city directory; never guess city IDs."""
+    """Read the complete GDE.WTF directory; tolerate slow upstream and reuse stale data."""
     data = await _api(
         "GET", "/cities",
-        request_timeout=aiohttp.ClientTimeout(total=1.5, connect=0.5, sock_read=1.0),
+        # This is a large reference dataset; a 1.5s deadline caused repeated
+        # timeouts in production. Keep the longer budget isolated to this GET.
+        request_timeout=aiohttp.ClientTimeout(total=8.0, connect=1.0, sock_read=6.5),
     )
     if not data.get("ok"):
         return [], data
-    raw = data.get("cities")
-    if not isinstance(raw, list):
-        return [], {"ok": False, "error": "invalid_api_response", "detail": "cities_missing"}
-    return [row for row in raw if isinstance(row, dict)], data
+    cities = _gdewtf_extract_city_rows(data)
+    if not cities:
+        return [], {"ok": False, "error": "invalid_api_response", "detail": "cities_missing_or_empty"}
+    return cities, {**data, "cities": cities, "city_count": len(cities)}
 
 
 async def _gdewtf_resolve_city_name(value: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
@@ -957,8 +978,17 @@ async def _gdewtf_resolve_region_name(value: str) -> tuple[str | None, list[str]
         return None, [], data
     regions: dict[str, tuple[str, set[str]]] = {}
     for city in cities:
-        raw_region = str(city.get("region") or "").strip()
-        city_id = str(city.get("id") or "").strip()
+        region_value = (
+            city.get("region") or city.get("region_name") or city.get("oblast")
+            or city.get("area")
+        )
+        if isinstance(region_value, dict):
+            region_value = (
+                region_value.get("name") or region_value.get("title")
+                or region_value.get("label") or region_value.get("value")
+            )
+        raw_region = str(region_value or "").strip()
+        city_id = str(city.get("id") or city.get("city_id") or "").strip()
         if not raw_region:
             continue
         key = _gdewtf_location_key(raw_region)
