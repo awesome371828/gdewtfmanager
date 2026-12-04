@@ -887,6 +887,8 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn('"error": "directory_loading"', directory)
         self.assertNotIn("await _api(", directory)
         self.assertIn("GDE.WTF city directory ready", self.source)
+        self.assertIn("Started background GDE.WTF city directory warm-up", self.source)
+        self.assertIn("_GDEWTF_CITY_DIRECTORY_TASK.cancel()", self.source)
         self.assertIn("Справочник городов загружается в фоне", self.source)
         self.assertIn("Загружаю справочник городов GDE.WTF в фоне", self.source)
 
