@@ -185,10 +185,11 @@ def _gdewtf_cache_key(path: str, params: dict[str, Any] | None) -> tuple[str, st
     return normalized_path, normalized_params
 
 
-def _gdewtf_invalidate_api_cache() -> None:
+def _gdewtf_invalidate_api_cache(*, preserve_access: bool = False) -> None:
     # Clear all read snapshots after writes so profiles, warns and lists don't stay stale.
     _GDEWTF_API_CACHE.clear()
-    _GDEWTF_ACCESS_CACHE.clear()
+    if not preserve_access:
+        _GDEWTF_ACCESS_CACHE.clear()
 
 
 def _gdewtf_stale_read(
@@ -335,7 +336,7 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
                         while len(_GDEWTF_API_CACHE) > 500:
                             _GDEWTF_API_CACHE.pop(next(iter(_GDEWTF_API_CACHE)))
                 elif method != "GET" and data.get("ok"):
-                    _gdewtf_invalidate_api_cache()
+                    _gdewtf_invalidate_api_cache(preserve_access=path in {"/mod/set", "/warn"})
                 return data
     except asyncio.TimeoutError as exc:
         _GDEWTF_API_CIRCUIT.failure()
@@ -2202,7 +2203,7 @@ async def gdewtf_command(message: Message) -> None:
             # directory downtime cannot block a simple moderator assignment.
             # GDE.WTF remains authoritative and validates the city server-side.
             city_name = " ".join(rest[1:]).strip()
-            body = {"q": rest[0], "city": city_name, "perms": "Лента"}
+            body = {"q": rest[0], "city": city_name, "perms": "Лента", "rgov": False, "amb": False}
             if action in {"амб", "amb"}:
                 body["amb"] = True
             data = await _gdewtf_write(
@@ -2238,7 +2239,7 @@ async def gdewtf_command(message: Message) -> None:
                 else:
                     await _gdewtf_safe_answer(message, "⚠️ " + _error_text(region_data))
                     return
-            body = {"q": rest[0], "rgov": True, "region": region, "perms": "Старший"}
+            body = {"q": rest[0], "rgov": True, "amb": False, "region": region, "perms": "Старший"}
             if action == "рег":
                 if region_city_ids:
                     body["cities"] = region_city_ids
