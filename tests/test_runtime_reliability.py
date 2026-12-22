@@ -39,7 +39,7 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         start = SOURCE.index("async def _gdewtf_authorize")
         end = SOURCE.index("async def _gdewtf_safe_answer", start)
         body = SOURCE[start:end]
-        self.assertIn("total=1.25", body)
+        self.assertIn("total=6.0", body)
         self.assertIn("transport_failure", body)
         self.assertIn("return False", body)
 
@@ -83,7 +83,7 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         start = SOURCE.index("async def _gdewtf_authorize_locked")
         end = SOURCE.index("async def _gdewtf_safe_answer", start)
         body = SOURCE[start:end]
-        self.assertIn("total=1.25", body)
+        self.assertIn("total=6.0", body)
         self.assertIn("A transport failure is not a definitive identity miss", body)
         self.assertEqual(body.count('if transport_failure is not None and mod is None:'), 1)
         self.assertIn('if mod is None and transport_failure is None:', body)
@@ -128,13 +128,16 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         self.assertIn("delete_one_message(target_message)", body)
         self.assertIn("delete_one_message(message)", body)
 
-    def test_configured_owner_bypasses_upstream_profile_lookup(self):
+    def test_configured_owner_cannot_bypass_controller_code_check(self):
         start = SOURCE.index("async def _gdewtf_authorize(")
         end = SOURCE.index("async def _gdewtf_authorize_locked", start)
         body = SOURCE[start:end]
-        self.assertIn('str(user_id) == str(OWNER_ID)', body)
-        self.assertIn('str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS', body)
-        self.assertLess(body.index("return True, \"\""), body.index("lock = _GDEWTF_AUTH_LOCKS.setdefault"))
+        self.assertNotIn('str(user_id) == str(OWNER_ID)', body)
+        self.assertNotIn('str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS', body)
+        locked = SOURCE[end:SOURCE.index("async def _gdewtf_safe_answer", end)]
+        self.assertIn("verified_code not in _GDEWTF_CONTROLLER_CODES", locked)
+        self.assertIn("linked_ids != {str(user_id)}", locked)
+        self.assertIn("public_code not in _GDEWTF_CONTROLLER_CODES", locked)
 
     def test_warn_and_ban_mutations_skip_slow_target_prelookup(self):
         start = SOURCE.index("target_actions_for_resolution = {")
@@ -223,7 +226,7 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         start = SOURCE.index('elif action in {"снять", "modremove"}:')
         end = SOURCE.index('elif action in {"бан", "ban"}:', start)
         body = SOURCE[start:end]
-        self.assertIn("total=4.0", body)
+        self.assertIn("total=8.0", body)
         self.assertIn("automatic retry suppressed", body)
         self.assertNotIn("verify = await _api", body)
         self.assertNotIn("total=3", body)
