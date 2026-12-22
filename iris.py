@@ -20,6 +20,7 @@ import os
 import re
 import time
 import threading
+import weakref
 import signal
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict, deque
@@ -244,7 +245,7 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
                         headers=headers,
                         connector=aiohttp.TCPConnector(
                             limit=100, limit_per_host=80, ttl_dns_cache=600,
-                            keepalive_timeout=90, enable_cleanup_closed=True,
+                            keepalive_timeout=20, enable_cleanup_closed=True,
                         ),
                     )
         async with _API_SESSION.request(
@@ -718,7 +719,7 @@ _GDEWTF_ACCESS_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
 # A verified profile is reused briefly to avoid making every command depend on
 # the external API. Revocations still take effect within this short window.
 _GDEWTF_ACCESS_CACHE_TTL = 30.0
-_GDEWTF_AUTH_LOCKS: dict[int, asyncio.Lock] = {}
+_GDEWTF_AUTH_LOCKS: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 _GDEWTF_AUTH_FAILURE_CACHE: dict[int, tuple[float, str]] = {}
 _GDEWTF_AUTH_FAILURE_TTL = 30.0
 _GDEWTF_KNOWN_PERMS = {
@@ -1159,12 +1160,6 @@ async def _gdewtf_authorize(user_id: int, action: str, username: str | None = No
     # Public profile viewing is read-only and available to every Telegram user.
     if action in {"профиль", "profile", "who", "mod"}:
         return True, ""
-    # BOT_OWNER_ID is trusted deployment configuration, not a username supplied
-    # by Telegram. Keep the owner able to use every command (including recovery
-    # and self-target operations) when their own GDE.WTF profile is banned or
-    # the upstream /mod endpoint is unavailable.
-    if str(user_id) == str(OWNER_ID) or str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS:
-        return True, ""
     lock = _GDEWTF_AUTH_LOCKS.setdefault(user_id, asyncio.Lock())
     async with lock:
         failed = _GDEWTF_AUTH_FAILURE_CACHE.get(user_id)
@@ -1193,7 +1188,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     # Positive-only short cache avoids repeated lookups for command bursts.
     # Authorization rules are still evaluated for every command.
     cached = _GDEWTF_ACCESS_CACHE.get(user_id)
-    if cached and time.monotonic() - cached[0] < _GDEWTF_ACCESS_CACHE_TTL:
+    if action in _GDEWTF_READONLY_ACTIONS and cached and time.monotonic() - cached[0] < _GDEWTF_ACCESS_CACHE_TTL:
         candidate = cached[1]
         if _gdewtf_profile_matches_telegram(candidate, user_id, username):
             mod = candidate
@@ -1208,14 +1203,14 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     # A sub-second auth deadline caused false denials on ordinary upstream jitter.
     # Cache/coalescing keeps the common path fast; allow one bounded 1.25s lookup
     # rather than making healthy but briefly busy profiles appear unlinked.
-    timeout = aiohttp.ClientTimeout(total=1.25, connect=0.35, sock_read=0.9)
+    timeout = aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5)
 
     async def lookup(query: str) -> dict[str, Any]:
         # Reuse the short positive GET cache. Evicting /mod before every lookup
         # defeated the cache and made each command wait on the upstream API.
         # Successful writes invalidate this snapshot; authorization still
         # verifies the Telegram identity and re-evaluates controller rights.
-        return await _api("GET", "/mod", params={"q": query}, request_timeout=timeout)
+        return await _api("GET", "/mod", params={"q": query}, request_timeout=timeout, skip_cache=True)
 
     # Query the stable Telegram ID first. Try username only after a definitive
     # miss; a timeout must not trigger a second request to the same API.
@@ -1256,9 +1251,9 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
         # The cache is invalidated after successful mutations and expires quickly.
         directory = await _api(
             "GET", "/mods",
-            request_timeout=aiohttp.ClientTimeout(total=2.5, connect=0.8, sock_read=2.0),
+            request_timeout=aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5),
         )
-        if not directory.get("ok"):
+        if not directory.get("ok") or directory.get("stale_cache"):
             transport_failure = directory
         else:
             entries = _gdewtf_extract_mods(directory)
@@ -1309,9 +1304,9 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     if not public_code:
         directory = await _api(
             "GET", "/mods",
-            request_timeout=aiohttp.ClientTimeout(total=1.5, connect=0.5, sock_read=1.0),
+            request_timeout=aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5),
         )
-        if directory.get("ok"):
+        if directory.get("ok") and not directory.get("stale_cache"):
             entries = _gdewtf_extract_mods(directory)
             for entry in entries:
                 if isinstance(entry, dict) and _gdewtf_profile_matches_telegram(entry, user_id, username):
@@ -1344,7 +1339,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
             # The RND profile is the authoritative permission source. Do not
             # serve a potentially stale cached snapshot for this security check.
             skip_cache=True,
-            request_timeout=aiohttp.ClientTimeout(total=1.35, connect=0.35, sock_read=1.0),
+            request_timeout=aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5),
         )
         rnd_profile = rnd_response.get("mod") if rnd_response.get("ok") and isinstance(rnd_response.get("mod"), dict) else None
     if not rnd_profile:
@@ -1367,6 +1362,18 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
             "Команда не выполнена; доступ не предоставлен."
         )
     mod = rnd_profile
+
+    # Every privileged command requires a live canonical code and explicit
+    # Telegram binding. Roles, usernames and deployment owner IDs cannot bypass it.
+    if action not in _GDEWTF_READONLY_ACTIONS:
+        linked_ids = {
+            str(mod.get(key)).strip()
+            for key in ("tg_id", "telegram_id", "telegram_user_id", "telegramId", "telegramUserId")
+            if mod.get(key) is not None and str(mod.get(key)).strip().isdigit()
+        }
+        if verified_code not in _GDEWTF_CONTROLLER_CODES or linked_ids != {str(user_id)}:
+            return False, "⛔ Нет прав: команда доступна только подтверждённым контроллерам GDE.WTF."
+        return True, ""
 
     # Only the configured owner/controllers bypass their own profile status.
     is_designated_controller = _gdewtf_is_designated_controller(mod, user_id)
@@ -1415,7 +1422,7 @@ async def _gdewtf_safe_answer(message: Message, *args: Any, **kwargs: Any) -> bo
     # from the profile/help builders are left untouched.
     if args and isinstance(args[0], str) and not args[0].startswith("✦ <b>"):
         args = (format_panel("ОТВЕТ GDE.WTF", args[0], "GDE.WTF · внешний API"), *args[1:])
-    kwargs["request_timeout"] = 1.5
+    kwargs["request_timeout"] = 10
     send_started = time.monotonic()
     try:
         await message.answer(*args, **kwargs)
@@ -2104,7 +2111,7 @@ async def gdewtf_command(message: Message) -> None:
                 _gdewtf_invalidate_api_cache()
                 verify = await _api(
                     "GET", "/mod", params={"q": q},
-                    request_timeout=aiohttp.ClientTimeout(total=1.5, connect=0.5, sock_read=1.0),
+                    request_timeout=aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5),
                 )
                 verify_mod = verify.get("mod") if verify.get("ok") and isinstance(verify.get("mod"), dict) else {}
                 after_count_known = bool(
@@ -2191,7 +2198,7 @@ async def gdewtf_command(message: Message) -> None:
                 body["amb"] = True
             data = await _gdewtf_write(
                 message, action, rest[0], "/mod/set", body=body,
-                request_timeout=aiohttp.ClientTimeout(total=2.5, connect=0.7, sock_read=1.8),
+                request_timeout=aiohttp.ClientTimeout(total=8.0, connect=2.0, sock_read=6.0),
             )
         elif action in {"рег", "rgov", "регион", "региональный"}:
             if len(rest) < 2:
@@ -2233,7 +2240,7 @@ async def gdewtf_command(message: Message) -> None:
                 body["cities"] = region_city_ids
             data = await _api(
                 "POST", "/mod/set", body=body,
-                request_timeout=aiohttp.ClientTimeout(total=2.5, connect=0.7, sock_read=1.8),
+                request_timeout=aiohttp.ClientTimeout(total=8.0, connect=2.0, sock_read=6.0),
             )
         elif action in {"назначить", "modset"}:
             if not rest:
@@ -2257,7 +2264,7 @@ async def gdewtf_command(message: Message) -> None:
                 # /mod/remove is a state-changing request. The previous 1.2s deadline
                 # produced avoidable ambiguous outcomes on ordinary upstream jitter.
                 # Match the bounded mutation budget used by ban/unban.
-                request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0),
+                request_timeout=aiohttp.ClientTimeout(total=8.0, connect=2.0, sock_read=6.0),
             )
             # Never chain a second slow request inside the Telegram update handler.
             # A timed-out write has an ambiguous outcome; report it honestly and do
@@ -2276,7 +2283,7 @@ async def gdewtf_command(message: Message) -> None:
                 body["reason"] = " ".join(rest[1:])
             data = await _gdewtf_write(
                 message, action, rest[0], "/ban", body=body,
-                request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0),
+                request_timeout=aiohttp.ClientTimeout(total=8.0, connect=2.0, sock_read=6.0),
             )
         elif action in {"разбан", "unban", "анбан"}:
             if not rest:
@@ -2286,7 +2293,7 @@ async def gdewtf_command(message: Message) -> None:
             # server can unban even when the target is absent from /mods.
             data = await _gdewtf_write(
                 message, action, rest[0], "/ban", body={"q": rest[0], "ban": False},
-                request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0),
+                request_timeout=aiohttp.ClientTimeout(total=8.0, connect=2.0, sock_read=6.0),
             )
         else:
             await _gdewtf_safe_answer(message, _help())
@@ -2478,8 +2485,8 @@ else:
 # Bound ordinary Telegram API calls so a stalled send cannot block a command
 # for 6–7 seconds. Keep polling's transport timeout longer than Telegram's
 # 25-second long-poll wait; otherwise the session default can abort every poll.
-_TELEGRAM_API_TIMEOUT = 2.5
-_TELEGRAM_POLLING_REQUEST_TIMEOUT = 35
+_TELEGRAM_API_TIMEOUT = 10
+_TELEGRAM_POLLING_REQUEST_TIMEOUT = 60
 
 class LowLatencyBot(Bot):
     async def __call__(self, method, request_timeout=None):
@@ -2488,6 +2495,8 @@ class LowLatencyBot(Bot):
                 request_timeout = _TELEGRAM_POLLING_REQUEST_TIMEOUT
             else:
                 request_timeout = _TELEGRAM_API_TIMEOUT
+        if isinstance(method, GetUpdates):
+            request_timeout = max(request_timeout, _TELEGRAM_POLLING_REQUEST_TIMEOUT)
         if not isinstance(method, GetUpdates):
             started = time.monotonic()
             try:
@@ -2512,7 +2521,7 @@ class LowLatencyBot(Bot):
                 await asyncio.sleep(delay)
             except (TelegramNetworkError, TelegramServerError) as exc:
                 network_failures += 1
-                delay = min(20.0, float(2 ** min(network_failures - 1, 4)))
+                delay = min(30.0, float(2 ** min(network_failures - 1, 5))) + random.uniform(0, 0.5)
                 log.warning(
                     "Telegram getUpdates transport failure (%s); retrying in %.1fs",
                     type(exc).__name__, delay,
@@ -2523,7 +2532,7 @@ class LowLatencyBot(Bot):
 # A short GetUpdates transport timeout causes repeated polls and delays updates.
 bot = LowLatencyBot(
     BOT_TOKEN,
-    session=AiohttpSession(timeout=12, limit=500),
+    session=AiohttpSession(timeout=30, limit=100),
     default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True),
 )
 dp = Dispatcher()
