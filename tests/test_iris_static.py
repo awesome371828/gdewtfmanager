@@ -526,13 +526,13 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         # AiohttpSession forwards kwargs to aiogram BaseSession; `family` is an
         # aiohttp TCPConnector option, not a supported AiohttpSession argument.
         self.assertNotIn("family=socket.AF_INET6", self.source)
-        self.assertEqual(self.source.count("AiohttpSession(timeout=12, limit=500)"), 2)
+        self.assertEqual(self.source.count("AiohttpSession(timeout=30, limit=100)"), 2)
 
     def test_ordinary_telegram_requests_have_a_bounded_four_second_timeout(self):
         # Keep ordinary sends bounded while allowing the 25-second GetUpdates
         # long poll to finish without a premature transport timeout.
-        self.assertIn("_TELEGRAM_API_TIMEOUT = 2.5", self.source)
-        self.assertIn("_TELEGRAM_POLLING_REQUEST_TIMEOUT = 35", self.source)
+        self.assertIn("_TELEGRAM_API_TIMEOUT = 10", self.source)
+        self.assertIn("_TELEGRAM_POLLING_REQUEST_TIMEOUT = 60", self.source)
         start = self.source.index("class LowLatencyBot")
         end = self.source.index("bot = LowLatencyBot(", start)
         body = self.source[start:end]
@@ -544,7 +544,7 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         start = self.source.index("async def _gdewtf_safe_answer")
         end = self.source.index("\n\n", self.source.index("return False", start))
         helper = self.source[start:end]
-        self.assertIn('kwargs["request_timeout"] = 1.5', helper)
+        self.assertIn('kwargs["request_timeout"] = 10', helper)
         self.assertIn("not retrying", helper)
         self.assertNotIn("for attempt in range", helper)
         self.assertEqual(helper.count("await message.answer(*args, **kwargs)"), 1)
@@ -584,8 +584,8 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         start = self.source.index("async def _gdewtf_authorize(")
         end = self.source.index("@gdewtf_router.message", start)
         auth = self.source[start:end]
-        self.assertIn('timeout = aiohttp.ClientTimeout(total=1.25, connect=0.35, sock_read=0.9)', auth)
-        self.assertIn("allow one bounded 1.25s lookup", auth)
+        self.assertIn('timeout = aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5)', auth)
+        self.assertIn("allow one bounded 6s lookup", auth)
         self.assertIn('error in {"api_unavailable", "unauthorized", "invalid_api_response"}', auth)
         self.assertIn('if mod is None and transport_failure is None and username:', auth)
         self.assertIn('cached = _GDEWTF_ACCESS_CACHE.get(user_id)', auth)
@@ -677,7 +677,7 @@ class PearCMStaticRegressionTests(unittest.TestCase):
             auth,
         )
         self.assertIn('message, action, rest[0], "/ban", body={"q": rest[0], "ban": False}', self.source)
-        self.assertIn('request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0)', self.source)
+        self.assertIn('request_timeout=aiohttp.ClientTimeout(total=8.0, connect=2.0, sock_read=6.0)', self.source)
         self.assertIn('data = await _gdewtf_write(message, action, q, "/warn/clear", body={"q": q})', self.source)
 
     def test_gdewtf_ban_and_unban_skip_target_prelookup_and_use_recovery_timeout(self):
@@ -685,10 +685,10 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         end = self.source.index("\n        is_warn_index =", start)
         resolver = self.source[start:end]
         self.assertIn('action not in {"бан", "ban", "разбан", "unban", "анбан"}', resolver)
-        self.assertIn('total=4.0, connect=0.8, sock_read=3.0', self.source)
+        self.assertIn('total=8.0, connect=2.0, sock_read=6.0', self.source)
         self.assertIn('body = {"q": rest[0], "ban": True}', self.source)
         self.assertIn('message, action, rest[0], "/ban", body={"q": rest[0], "ban": False}', self.source)
-        self.assertIn('request_timeout=aiohttp.ClientTimeout(total=4.0, connect=0.8, sock_read=3.0)', self.source)
+        self.assertIn('request_timeout=aiohttp.ClientTimeout(total=8.0, connect=2.0, sock_read=6.0)', self.source)
 
     def test_gdewtf_circuit_breaker_does_not_extend_open_state_on_late_failures(self):
         start = self.source.index("class _GDEWTFAPICircuitBreaker")
