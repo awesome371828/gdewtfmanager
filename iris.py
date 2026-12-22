@@ -1201,7 +1201,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     # Authorization must fail quickly when the external service is unhealthy;
     # the circuit breaker prevents every command from paying this timeout.
     # A sub-second auth deadline caused false denials on ordinary upstream jitter.
-    # Cache/coalescing keeps the common path fast; allow one bounded 1.25s lookup
+    # Cache/coalescing keeps the common path fast; allow one bounded 6s lookup
     # rather than making healthy but briefly busy profiles appear unlinked.
     timeout = aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5)
 
@@ -1327,6 +1327,10 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
             "⛔ У Telegram-аккаунта не найден подтверждённый профиль RND-XXXX в GDE.WTF. "
             "Привяжи Telegram к профилю модератора."
         )
+
+    # Reject non-controller codes before making a second network request.
+    if action not in _GDEWTF_READONLY_ACTIONS and public_code not in _GDEWTF_CONTROLLER_CODES:
+        return False, "⛔ Нет прав: команда доступна только контроллерам GDE.WTF."
 
     # A positive cache entry is stored only after the canonical RND lookup
     # and Telegram identity verification below. Reuse it for its short TTL:
@@ -2521,6 +2525,9 @@ class LowLatencyBot(Bot):
                 await asyncio.sleep(delay)
             except (TelegramNetworkError, TelegramServerError) as exc:
                 network_failures += 1
+                if network_failures % 3 == 0:
+                    # Recycle the transport after repeated failures, including stale sockets.
+                    await self.session.close()
                 delay = min(30.0, float(2 ** min(network_failures - 1, 5))) + random.uniform(0, 0.5)
                 log.warning(
                     "Telegram getUpdates transport failure (%s); retrying in %.1fs",
@@ -10404,7 +10411,7 @@ async def run_forever() -> None:
                 # silently restore aiogram's 60-second default.
                 bot = LowLatencyBot(
                     BOT_TOKEN,
-                    session=AiohttpSession(timeout=12, limit=500),
+                    session=AiohttpSession(timeout=30, limit=100),
                     default=DefaultBotProperties(
                         parse_mode=ParseMode.HTML, link_preview_is_disabled=True
                     ),
