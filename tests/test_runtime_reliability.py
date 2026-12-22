@@ -310,22 +310,26 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         end = SOURCE.index('elif action in {"назначить", "modset"}:', start)
         body = SOURCE[start:end]
         self.assertIn('city_name = " ".join(rest[1:]).strip()', body)
-        self.assertIn('"city": city_name', body)
+        self.assertIn('"city": str(city["id"])', body)
         self.assertIn('"perms": "Лента"', body)
         self.assertIn('body["amb"] = True', body)
         self.assertIn('elif action in {"рег", "rgov", "регион", "региональный"}:', body)
         self.assertIn('"rgov": True', body)
         self.assertIn('"perms": "Старший"', body)
         self.assertIn('body["cities"] = region_city_ids', body)
-        self.assertIn('"POST", "/mod/set", body=body', body)
+        self.assertIn('await _gdewtf_write(', body)
+        self.assertIn('message, action, rest[0], "/mod/set", body=body', body)
 
-    def test_city_assignment_does_not_depend_on_cities_directory(self):
+    def test_city_assignment_resolves_authoritative_city_id(self):
         start = SOURCE.index('elif action in {"амб", "amb", "модер", "модератор"}:')
         end = SOURCE.index('elif action in {"рег", "rgov"', start)
         body = SOURCE[start:end]
-        self.assertNotIn('_gdewtf_resolve_city_name', body)
+        self.assertIn('await _gdewtf_resolve_city_name(city_name)', body)
+        self.assertIn('await asyncio.shield(refresh)', body)
+        self.assertIn('if city is None:', body)
+        self.assertIn('return', body)
         self.assertIn('city_name = " ".join(rest[1:]).strip()', body)
-        self.assertIn('"city": city_name', body)
+        self.assertIn('"city": str(city["id"])', body)
 
     def test_region_assignment_falls_back_to_api_validation_without_city_directory(self):
         start = SOURCE.index('elif action in {"рег", "rgov"')
@@ -335,7 +339,8 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         self.assertIn("Assigning region without city-directory enrichment", body)
         self.assertIn('region = region_name', body)
         self.assertIn('region_city_ids = []', body)
-        self.assertIn('"POST", "/mod/set", body=body', body)
+        self.assertIn('await _gdewtf_write(', body)
+        self.assertIn('message, action, rest[0], "/mod/set", body=body', body)
 
 if __name__ == "__main__":
     unittest.main()
