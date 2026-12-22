@@ -10,9 +10,11 @@ SOURCE = (ROOT / "iris.py").read_text(encoding="utf-8")
 class RuntimeReliabilityRegressionTests(unittest.TestCase):
     def test_gdewtf_api_circuit_breaker_is_wired_into_requests(self):
         self.assertIn("class _GDEWTFAPICircuitBreaker", SOURCE)
-        self.assertIn("_GDEWTF_API_CIRCUIT.allow()", SOURCE)
-        self.assertIn("_GDEWTF_API_CIRCUIT.failure()", SOURCE)
-        self.assertIn("_GDEWTF_API_CIRCUIT.success()", SOURCE)
+        self.assertIn('circuit = _GDEWTF_CITY_API_CIRCUIT if normalized_path == "/cities" else _GDEWTF_API_CIRCUIT', SOURCE)
+        self.assertIn("_GDEWTF_CITY_API_CIRCUIT = _GDEWTFAPICircuitBreaker()", SOURCE)
+        self.assertIn("circuit.allow()", SOURCE)
+        self.assertIn("circuit.failure()", SOURCE)
+        self.assertIn("circuit.success()", SOURCE)
         self.assertIn('"detail": "circuit_open"', SOURCE)
 
     def test_get_updates_honours_telegram_retry_after(self):
