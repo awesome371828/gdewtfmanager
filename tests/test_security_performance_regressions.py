@@ -149,7 +149,7 @@ class SecurityAndPerformanceRegressions(unittest.TestCase):
         start = SOURCE.index('elif action in {"снять", "modremove"}:')
         end = SOURCE.index('elif action in {"бан", "ban"}:', start)
         body = SOURCE[start:end]
-        self.assertIn("total=4.0, connect=0.8, sock_read=3.0", body)
+        self.assertIn("total=8.0, connect=2.0, sock_read=6.0", body)
         self.assertNotIn("total=1.2", body)
 
 
