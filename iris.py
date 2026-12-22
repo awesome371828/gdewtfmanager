@@ -1090,12 +1090,7 @@ _GDEWTF_CONTROLLER_CODES = frozenset({"RND-LJKD", "RND-8VWA"})
 # Stable Telegram account of the RND-8VWA controller. This identity fallback
 # is required for recovery when GDE.WTF hides/omits the public code on a
 # banned profile response. It is safe only after the Telegram identity check.
-_GDEWTF_CONTROLLER_TELEGRAM_IDS = frozenset(
-    {"6652898792"} | {
-        value for value in [os.getenv("GDEWTF_RND_LJKD_TELEGRAM_ID", "").strip()]
-        if value.isascii() and value.isdigit() and int(value) > 0
-    }
-)
+_GDEWTF_CONTROLLER_TELEGRAM_IDS = frozenset({"6652898792", "7086128174"})
 # Informational actions without a dedicated permission mapping remain available to linked active moderators.
 _GDEWTF_READONLY_ACTIONS = frozenset({
     "gde", "gdewtf", "профиль", "profile", "who", "кто", "статус", "status", "права",
