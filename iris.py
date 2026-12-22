@@ -1090,7 +1090,12 @@ _GDEWTF_CONTROLLER_CODES = frozenset({"RND-LJKD", "RND-8VWA"})
 # Stable Telegram account of the RND-8VWA controller. This identity fallback
 # is required for recovery when GDE.WTF hides/omits the public code on a
 # banned profile response. It is safe only after the Telegram identity check.
-_GDEWTF_CONTROLLER_TELEGRAM_IDS = frozenset({"6652898792"})
+_GDEWTF_CONTROLLER_TELEGRAM_IDS = frozenset(
+    {"6652898792"} | {
+        value for value in [os.getenv("GDEWTF_RND_LJKD_TELEGRAM_ID", "").strip()]
+        if value.isascii() and value.isdigit() and int(value) > 0
+    }
+)
 # Informational actions without a dedicated permission mapping remain available to linked active moderators.
 _GDEWTF_READONLY_ACTIONS = frozenset({
     "gde", "gdewtf", "профиль", "profile", "who", "кто", "статус", "status", "права",
@@ -1160,6 +1165,10 @@ async def _gdewtf_authorize(user_id: int, action: str, username: str | None = No
     """Authorize public profile reads, configured controllers, and linked moderators."""
     # Public profile viewing is read-only and available to every Telegram user.
     if action in {"профиль", "profile", "who", "mod"}:
+        return True, ""
+    # Explicitly provisioned controller identities are local authorization,
+    # independent of external API availability. Never trust usernames here.
+    if action not in _GDEWTF_READONLY_ACTIONS and str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS:
         return True, ""
     lock = _GDEWTF_AUTH_LOCKS.setdefault(user_id, asyncio.Lock())
     async with lock:
