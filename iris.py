@@ -1191,7 +1191,7 @@ def _gdewtf_is_owner_or_chief(profile: dict[str, Any]) -> bool:
 async def _gdewtf_authorize(user_id: int, action: str, username: str | None = None) -> tuple[bool, str]:
     """Authorize public profile reads, configured controllers, and linked moderators."""
     # Public profile viewing is read-only and available to every Telegram user.
-    if action in {"профиль", "profile", "who", "mod"}:
+    if action in {"профиль", "profile", "who", "mod", "города", "cities"}:
         return True, ""
     # Explicitly provisioned controller identities are local authorization,
     # independent of external API availability. Never trust usernames here.
