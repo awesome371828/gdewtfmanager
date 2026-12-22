@@ -173,10 +173,18 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         start = SOURCE.index("async def _gdewtf_authorize(")
         end = SOURCE.index("async def _gdewtf_authorize_locked", start)
         body = SOURCE[start:end]
-        public_guard = 'if action in {"профиль", "profile", "who", "mod"}:'
-        self.assertIn(public_guard, body)
-        self.assertLess(body.index(public_guard), body.index("lock = _GDEWTF_AUTH_LOCKS.setdefault"))
-        self.assertIn("return True, \"\"", body)
+        function = ast.parse(body).body[0]
+        guard = next(node for node in function.body if isinstance(node, ast.If))
+        self.assertIsInstance(guard.test, ast.Compare)
+        self.assertEqual(guard.test.left.id, "action")
+        self.assertIsInstance(guard.test.ops[0], ast.In)
+        self.assertEqual(ast.literal_eval(guard.test.comparators[0]),
+                         {"профиль", "profile", "who", "mod", "города", "cities"})
+        self.assertIsInstance(guard.body[0], ast.Return)
+        self.assertEqual(ast.literal_eval(guard.body[0].value), (True, ""))
+        self.assertLess(guard.lineno, next(node.lineno for node in function.body
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "lock" for t in node.targets)))
+
 
     def test_bare_profile_uses_sender_and_reuses_single_resolved_profile(self):
         start = SOURCE.index("async def gdewtf_command")
