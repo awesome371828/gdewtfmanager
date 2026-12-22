@@ -965,6 +965,37 @@ def _gdewtf_save_city_snapshot(rows):
         log_gdewtf.warning('Could not persist city directory', exc_info=True)
 
 
+async def _gdewtf_public_city_directory():
+    from html.parser import HTMLParser
+
+    class CityParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows = {}
+
+        def handle_starttag(self, tag, attrs):
+            values = dict(attrs)
+            if tag != "a" or "city" not in (values.get("class") or "").split():
+                return
+            city_id = values.get("data-id")
+            name = values.get("data-name")
+            region = values.get("data-region")
+            if city_id and name and region:
+                self.rows[city_id] = {"id": city_id, "name": name, "region": region}
+
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get("https://gde.wtf/cities") as response:
+                response.raise_for_status()
+                parser = CityParser()
+                parser.feed(await response.text())
+        if len(parser.rows) >= 1000:
+            return list(parser.rows.values())
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        log_gdewtf.warning("Public city directory unavailable")
+    return []
+
+
 async def _gdewtf_refresh_city_directory() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     global _GDEWTF_CITY_DIRECTORY_CACHE
     data = await _api(
@@ -972,6 +1003,11 @@ async def _gdewtf_refresh_city_directory() -> tuple[list[dict[str, Any]], dict[s
         request_timeout=aiohttp.ClientTimeout(total=8.0, connect=1.0, sock_read=6.5),
     )
     if not data.get("ok"):
+        public_rows = await _gdewtf_public_city_directory()
+        if public_rows:
+            _GDEWTF_CITY_DIRECTORY_CACHE = (time.monotonic(), public_rows)
+            await asyncio.to_thread(_gdewtf_save_city_snapshot, public_rows)
+            return public_rows, {"ok": True, "cities": public_rows, "city_count": len(public_rows)}
         cached = _GDEWTF_CITY_DIRECTORY_CACHE
         if cached and time.monotonic() - cached[0] <= _GDEWTF_CITY_DIRECTORY_MAX_STALE:
             return cached[1], {"ok": True, "cities": cached[1], "city_count": len(cached[1]), "stale_cache": True}
