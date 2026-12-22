@@ -1389,7 +1389,8 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
         return False, "⛔ Аккаунт отключён или заблокирован в GDE.WTF. Обратись к контроллеру проекта для восстановления."
 
     # The canonical RND profile is the sole source of per-command permissions.
-    _GDEWTF_ACCESS_CACHE[user_id] = (time.monotonic(), mod)
+    if not cached_profile:
+        _GDEWTF_ACCESS_CACHE[user_id] = (time.monotonic(), mod)
     if (
         is_designated_controller
         or str(user_id) == str(OWNER_ID)
@@ -2531,7 +2532,10 @@ class LowLatencyBot(Bot):
                 network_failures += 1
                 if network_failures % 3 == 0:
                     # Recycle the transport after repeated failures, including stale sockets.
-                    await self.session.close()
+                    try:
+                        await self.session.close()
+                    except Exception:
+                        log.exception("Telegram transport recycle failed; polling will retry")
                 delay = min(30.0, float(2 ** min(network_failures - 1, 5))) + random.uniform(0, 0.5)
                 log.warning(
                     "Telegram getUpdates transport failure (%s); retrying in %.1fs",
@@ -9468,7 +9472,12 @@ async def main() -> None:
         # Re-check immediately before polling. A stale deployment can leave a webhook
         # registered after the earlier startup cleanup, and Telegram refuses getUpdates
         # while any webhook is active. Do not discard pending updates while switching.
-        for poll_attempt in range(1, 4):
+        poll_attempt = 0
+        startup_network_failures = 0
+        while True:
+            if _SHUTDOWN_EVENT is not None and _SHUTDOWN_EVENT.is_set():
+                return
+            poll_attempt += 1
             try:
                 webhook_info = await bot.get_webhook_info()
                 if webhook_info.url:
@@ -9505,6 +9514,13 @@ async def main() -> None:
                     handle_signals=False,
                 )
                 break
+            except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError) as exc:
+                startup_network_failures += 1
+                poll_attempt -= 1
+                delay = min(30.0, 2.0 ** min(startup_network_failures - 1, 5))
+                log.warning("Telegram startup/polling transport failure (%s); retrying in %.1fs", type(exc).__name__, delay)
+                await asyncio.sleep(delay)
+                continue
             except TelegramConflictError as exc:
                 error_text = str(exc).casefold()
                 if "webhook is active" in error_text or "deletewebhook" in error_text:
