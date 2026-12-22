@@ -177,6 +177,7 @@ class _GDEWTFAPICircuitBreaker:
 
 
 _GDEWTF_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
+_GDEWTF_CITY_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
 
 
 def _gdewtf_cache_key(path: str, params: dict[str, Any] | None) -> tuple[str, str]:
@@ -228,13 +229,14 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
     }
     global _API_SESSION
     normalized_path = "/" + path.lstrip("/")
+    circuit = _GDEWTF_CITY_API_CIRCUIT if normalized_path == "/cities" else _GDEWTF_API_CIRCUIT
     cache_ttl = _GDEWTF_API_CACHE_TTL.get(normalized_path, 0.0) if method == "GET" and not skip_cache else 0.0
     cache_key = _gdewtf_cache_key(normalized_path, params) if cache_ttl else None
     if cache_key is not None:
         cached = _GDEWTF_API_CACHE.get(cache_key)
         if cached and time.monotonic() - cached[0] < cache_ttl:
             return dict(cached[1])
-    if not _GDEWTF_API_CIRCUIT.allow():
+    if not circuit.allow():
         return {"ok": False, "error": "api_unavailable", "detail": "circuit_open"}
     request_started = time.monotonic()
     try:
@@ -304,19 +306,19 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
                     # A non-JSON response from a data endpoint is not an empty success.
                     data = {"ok": False, "error": "invalid_api_response"}
                 if response.status >= 500:
-                    _GDEWTF_API_CIRCUIT.failure()
+                    circuit.failure()
                     data["ok"] = False
                     data.setdefault("error", "api_unavailable")
                     data.setdefault("detail", "upstream_server_error")
                 elif response.status == 429:
-                    _GDEWTF_API_CIRCUIT.failure()
+                    circuit.failure()
                     data["ok"] = False
                     data.setdefault("error", "rate_limited")
                     retry_after = response.headers.get("Retry-After")
                     if retry_after:
                         data.setdefault("retry_after", retry_after[:40])
                 else:
-                    _GDEWTF_API_CIRCUIT.success()
+                    circuit.success()
                 if response.status >= 400:
                     data.setdefault("ok", False)
                     data.setdefault("http_status", response.status)
@@ -339,7 +341,7 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
                     _gdewtf_invalidate_api_cache(preserve_access=path in {"/mod/set", "/warn"})
                 return data
     except asyncio.TimeoutError as exc:
-        _GDEWTF_API_CIRCUIT.failure()
+        circuit.failure()
         log_gdewtf.warning(
             "GDE.WTF API timeout (%s %s, base=%s, total=%.1fs)",
             method, path, API_BASE, (request_timeout or _TIMEOUT).total,
@@ -349,7 +351,7 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
             return stale
         return {"ok": False, "error": "api_unavailable", "detail": "timeout"}
     except aiohttp.ClientConnectorError as exc:
-        _GDEWTF_API_CIRCUIT.failure()
+        circuit.failure()
         # This distinguishes DNS/TCP/TLS connection failures from a slow API response.
         log_gdewtf.warning(
             "GDE.WTF API connection failed (%s %s, base=%s): %s: %s",
@@ -360,7 +362,7 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
             return stale
         return {"ok": False, "error": "api_unavailable", "detail": "connection"}
     except aiohttp.ClientError as exc:
-        _GDEWTF_API_CIRCUIT.failure()
+        circuit.failure()
         log_gdewtf.warning(
             "GDE.WTF API client error (%s %s, base=%s): %s: %s",
             method, path, API_BASE, type(exc).__name__, str(exc)[:240],
@@ -370,7 +372,7 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
             return stale
         return {"ok": False, "error": "api_unavailable", "detail": "client_error"}
     except (OSError, RuntimeError, ValueError) as exc:
-        _GDEWTF_API_CIRCUIT.failure()
+        circuit.failure()
         log_gdewtf.exception(
             "GDE.WTF API request setup/transport failed (%s %s, base=%s): %s",
             method, path, API_BASE, type(exc).__name__,
@@ -937,7 +939,30 @@ def _gdewtf_extract_city_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
 _GDEWTF_CITY_DIRECTORY_CACHE: tuple[float, list[dict[str, Any]]] | None = None
 _GDEWTF_CITY_DIRECTORY_TASK: asyncio.Task | None = None
 _GDEWTF_CITY_DIRECTORY_LOCK = asyncio.Lock()
-_GDEWTF_CITY_DIRECTORY_MAX_STALE = 86400.0
+_GDEWTF_CITY_DIRECTORY_MAX_STALE = 86400.0 * 30
+_GDEWTF_CITY_DIRECTORY_RETRY_AT = 0.0
+_GDEWTF_CITY_DIRECTORY_FILE = os.getenv('GDEWTF_CITY_CACHE_FILE', 'gdewtf_cities.json')
+
+
+def _gdewtf_load_city_snapshot():
+    try:
+        with open(_GDEWTF_CITY_DIRECTORY_FILE, encoding='utf-8') as f:
+            rows = json.load(f)
+        if isinstance(rows, list) and rows and all(isinstance(row, dict) and row.get('id') and row.get('name') for row in rows):
+            return rows
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def _gdewtf_save_city_snapshot(rows):
+    try:
+        tmp = _GDEWTF_CITY_DIRECTORY_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(rows, f, ensure_ascii=False)
+        os.replace(tmp, _GDEWTF_CITY_DIRECTORY_FILE)
+    except OSError:
+        log_gdewtf.warning('Could not persist city directory', exc_info=True)
 
 
 async def _gdewtf_refresh_city_directory() -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -955,11 +980,12 @@ async def _gdewtf_refresh_city_directory() -> tuple[list[dict[str, Any]], dict[s
     if not cities:
         return [], {"ok": False, "error": "invalid_api_response", "detail": "cities_missing_or_empty"}
     _GDEWTF_CITY_DIRECTORY_CACHE = (time.monotonic(), cities)
+    await asyncio.to_thread(_gdewtf_save_city_snapshot, cities)
     return cities, {**data, "cities": cities, "city_count": len(cities)}
 
 
 async def _gdewtf_city_directory_refresh_task() -> None:
-    global _GDEWTF_CITY_DIRECTORY_TASK
+    global _GDEWTF_CITY_DIRECTORY_TASK, _GDEWTF_CITY_DIRECTORY_RETRY_AT
     try:
         cities, data = await _gdewtf_refresh_city_directory()
         if data.get("ok"):
@@ -977,19 +1003,25 @@ async def _gdewtf_city_directory_refresh_task() -> None:
     except Exception:
         log_gdewtf.exception("Unexpected GDE.WTF city directory refresh failure")
     finally:
+        _GDEWTF_CITY_DIRECTORY_RETRY_AT = time.monotonic() + 60.0
         _GDEWTF_CITY_DIRECTORY_TASK = None
 
 
 async def _gdewtf_city_directory() -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Return a local snapshot immediately; trigger a non-blocking refresh if needed."""
-    global _GDEWTF_CITY_DIRECTORY_TASK
+    global _GDEWTF_CITY_DIRECTORY_TASK, _GDEWTF_CITY_DIRECTORY_CACHE
     cached = _GDEWTF_CITY_DIRECTORY_CACHE
     now = time.monotonic()
+    if cached is None:
+        rows = await asyncio.to_thread(_gdewtf_load_city_snapshot)
+        if rows and _GDEWTF_CITY_DIRECTORY_CACHE is None:
+            _GDEWTF_CITY_DIRECTORY_CACHE = (now - 900.0, rows)
+        cached = _GDEWTF_CITY_DIRECTORY_CACHE
     if cached and now - cached[0] <= _GDEWTF_CITY_DIRECTORY_MAX_STALE:
         age = now - cached[0]
-        if age >= 900.0 and _GDEWTF_CITY_DIRECTORY_TASK is None:
+        if age >= 900.0 and _GDEWTF_CITY_DIRECTORY_TASK is None and now >= _GDEWTF_CITY_DIRECTORY_RETRY_AT:
             async with _GDEWTF_CITY_DIRECTORY_LOCK:
-                if _GDEWTF_CITY_DIRECTORY_TASK is None:
+                if _GDEWTF_CITY_DIRECTORY_TASK is None and now >= _GDEWTF_CITY_DIRECTORY_RETRY_AT:
                     _GDEWTF_CITY_DIRECTORY_TASK = asyncio.create_task(
                         _gdewtf_city_directory_refresh_task(),
                         name="gdewtf-city-directory-refresh",
@@ -1001,7 +1033,7 @@ async def _gdewtf_city_directory() -> tuple[list[dict[str, Any]], dict[str, Any]
         return cached[1], result
 
     async with _GDEWTF_CITY_DIRECTORY_LOCK:
-        if _GDEWTF_CITY_DIRECTORY_TASK is None:
+        if _GDEWTF_CITY_DIRECTORY_TASK is None and now >= _GDEWTF_CITY_DIRECTORY_RETRY_AT:
             _GDEWTF_CITY_DIRECTORY_TASK = asyncio.create_task(
                 _gdewtf_city_directory_refresh_task(),
                 name="gdewtf-city-directory-refresh",
