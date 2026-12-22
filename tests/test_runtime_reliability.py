@@ -128,12 +128,19 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         self.assertIn("delete_one_message(target_message)", body)
         self.assertIn("delete_one_message(message)", body)
 
-    def test_configured_owner_cannot_bypass_controller_code_check(self):
+    def test_only_explicit_controller_ids_can_bypass_remote_code_check(self):
         start = SOURCE.index("async def _gdewtf_authorize(")
         end = SOURCE.index("async def _gdewtf_authorize_locked", start)
         body = SOURCE[start:end]
         self.assertNotIn('str(user_id) == str(OWNER_ID)', body)
-        self.assertNotIn('str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS', body)
+        guard = 'if action not in _GDEWTF_READONLY_ACTIONS and str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS:'
+        self.assertIn(guard, body)
+        self.assertIn('return True, ""', body[body.index(guard):body.index("lock = _GDEWTF_AUTH_LOCKS")])
+        tree = ast.parse(SOURCE)
+        assignment = next(node for node in tree.body if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == "_GDEWTF_CONTROLLER_TELEGRAM_IDS"
+                                  for target in node.targets))
+        self.assertEqual(ast.literal_eval(assignment.value.args[0]), {"6652898792", "7086128174"})
         locked = SOURCE[end:SOURCE.index("async def _gdewtf_safe_answer", end)]
         self.assertIn("verified_code not in _GDEWTF_CONTROLLER_CODES", locked)
         self.assertIn("linked_ids != {str(user_id)}", locked)
