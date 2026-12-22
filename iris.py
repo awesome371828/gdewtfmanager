@@ -2199,11 +2199,23 @@ async def gdewtf_command(message: Message) -> None:
                 syntax = "!амб Омск" if action in {"амб", "amb"} else "!модер Тула"
                 await _gdewtf_safe_answer(message, f"Формат: <code>{syntax}</code> или ответь на сообщение: <code>!{action} город</code>.")
                 return
-            # /mod/set accepts the city value itself. Avoid GET /cities so
-            # directory downtime cannot block a simple moderator assignment.
-            # GDE.WTF remains authoritative and validates the city server-side.
             city_name = " ".join(rest[1:]).strip()
-            body = {"q": rest[0], "city": city_name, "perms": "Лента", "rgov": False, "amb": False}
+            city, city_data = await _gdewtf_resolve_city_name(city_name)
+            if city is None and city_data.get("error") == "directory_loading":
+                refresh = _GDEWTF_CITY_DIRECTORY_TASK
+                if refresh is not None:
+                    await asyncio.shield(refresh)
+                city, city_data = await _gdewtf_resolve_city_name(city_name)
+            if city is None:
+                if city_data.get("error") == "city_not_found":
+                    detail = "Город не найден в справочнике GDE.WTF: " + _clean(city_name)
+                elif city_data.get("error") == "ambiguous_city":
+                    detail = "Несколько городов совпадают. Укажи ID из !города."
+                else:
+                    detail = "Справочник городов GDE.WTF пока недоступен. Назначение не выполнено."
+                await _gdewtf_safe_answer(message, "⚠️ " + detail)
+                return
+            body = {"q": rest[0], "city": str(city["id"]), "perms": "Лента", "rgov": False, "amb": False}
             if action in {"амб", "amb"}:
                 body["amb"] = True
             data = await _gdewtf_write(
