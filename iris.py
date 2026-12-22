@@ -1188,7 +1188,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     # Positive-only short cache avoids repeated lookups for command bursts.
     # Authorization rules are still evaluated for every command.
     cached = _GDEWTF_ACCESS_CACHE.get(user_id)
-    if action in _GDEWTF_READONLY_ACTIONS and cached and time.monotonic() - cached[0] < _GDEWTF_ACCESS_CACHE_TTL:
+    if cached and time.monotonic() - cached[0] < _GDEWTF_ACCESS_CACHE_TTL:
         candidate = cached[1]
         if _gdewtf_profile_matches_telegram(candidate, user_id, username):
             mod = candidate
@@ -1335,7 +1335,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     # A positive cache entry is stored only after the canonical RND lookup
     # and Telegram identity verification below. Reuse it for its short TTL:
     # re-fetching the same RND profile on every command defeated the cache.
-    if cached_profile:
+    if cached_profile or (action not in _GDEWTF_READONLY_ACTIONS and _gdewtf_public_code(mod) == public_code and not transport_failure and any(str(mod.get(k, "")).strip() == str(user_id) for k in ("tg_id", "telegram_id", "telegram_user_id", "telegramId", "telegramUserId"))):
         rnd_profile = mod
     else:
         rnd_response = await _api(
@@ -1377,6 +1377,10 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
         }
         if verified_code not in _GDEWTF_CONTROLLER_CODES or linked_ids != {str(user_id)}:
             return False, "⛔ Нет прав: команда доступна только подтверждённым контроллерам GDE.WTF."
+        if mod.get("banned") is True or mod.get("active") is False:
+            return False, "⛔ Аккаунт отключён или заблокирован в GDE.WTF."
+        if not cached_profile:
+            _GDEWTF_ACCESS_CACHE[user_id] = (time.monotonic(), mod)
         return True, ""
 
     # Only the configured owner/controllers bypass their own profile status.
@@ -2242,8 +2246,8 @@ async def gdewtf_command(message: Message) -> None:
                 body["cities"] = [city.strip() for city in re.split(r"[,;]+", " ".join(rest[2:])) if city.strip()]
             elif region_city_ids:
                 body["cities"] = region_city_ids
-            data = await _api(
-                "POST", "/mod/set", body=body,
+            data = await _gdewtf_write(
+                message, action, rest[0], "/mod/set", body=body,
                 request_timeout=aiohttp.ClientTimeout(total=8.0, connect=2.0, sock_read=6.0),
             )
         elif action in {"назначить", "modset"}:
