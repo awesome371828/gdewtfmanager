@@ -17,6 +17,8 @@ RUN python -m pip install --upgrade pip \
 # Copy every local module imported by the application, including PostgreSQL adapter.
 COPY iris.py moderation_full.py pear_core.py postgres_adapter.py gdewtf_reliability.py schema.sql entrypoint.sh ./
 COPY tests ./tests
+# The diagnostic module is imported by tests and shipped for host-side checks.
+COPY scripts ./scripts
 # Static regression tests inspect the build recipe; include it in the test image.
 COPY Dockerfile ./Dockerfile
 COPY .dockerignore ./.dockerignore
