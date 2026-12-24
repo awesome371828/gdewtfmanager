@@ -178,6 +178,9 @@ class _GDEWTFAPICircuitBreaker:
 
 _GDEWTF_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
 _GDEWTF_CITY_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
+# A slow profile endpoint must not prevent a controller from using a healthy
+# moderator directory, diagnostics, or a separately journaled mutation.
+_GDEWTF_PROFILE_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
 
 
 def _gdewtf_cache_key(path: str, params: dict[str, Any] | None) -> tuple[str, str]:
@@ -229,7 +232,12 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
     }
     global _API_SESSION
     normalized_path = "/" + path.lstrip("/")
-    circuit = _GDEWTF_CITY_API_CIRCUIT if normalized_path == "/cities" else _GDEWTF_API_CIRCUIT
+    if normalized_path == "/cities":
+        circuit = _GDEWTF_CITY_API_CIRCUIT
+    elif method.upper() == "GET" and normalized_path == "/mod":
+        circuit = _GDEWTF_PROFILE_API_CIRCUIT
+    else:
+        circuit = _GDEWTF_API_CIRCUIT
     cache_ttl = _GDEWTF_API_CACHE_TTL.get(normalized_path, 0.0) if method == "GET" and not skip_cache else 0.0
     cache_key = _gdewtf_cache_key(normalized_path, params) if cache_ttl else None
     if cache_key is not None:
@@ -1231,24 +1239,30 @@ async def _gdewtf_authorize(user_id: int, action: str, username: str | None = No
         return True, ""
     # Explicitly provisioned controller identities are local authorization,
     # independent of external API availability. Never trust usernames here.
-    if action not in _GDEWTF_READONLY_ACTIONS and str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS:
+    if action in _GDEWTF_COMMAND_ACTIONS and str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS:
         return True, ""
     lock = _GDEWTF_AUTH_LOCKS.setdefault(user_id, asyncio.Lock())
     async with lock:
         failed = _GDEWTF_AUTH_FAILURE_CACHE.get(user_id)
         if failed and time.monotonic() - failed[0] < _GDEWTF_AUTH_FAILURE_TTL:
             return False, failed[1]
+        _GDEWTF_AUTH_FAILURE_CACHE.pop(user_id, None)
         result = await _gdewtf_authorize_locked(user_id, action, username)
-        if not result[0] and result[1].startswith("⚠️"):
-            _GDEWTF_AUTH_FAILURE_CACHE[user_id] = (time.monotonic(), result[1])
-        else:
-            _GDEWTF_AUTH_FAILURE_CACHE.pop(user_id, None)
         if len(_GDEWTF_AUTH_FAILURE_CACHE) > 2000:
             cutoff = time.monotonic() - _GDEWTF_AUTH_FAILURE_TTL
             for cached_id, (stamp, _) in list(_GDEWTF_AUTH_FAILURE_CACHE.items()):
                 if stamp < cutoff:
                     _GDEWTF_AUTH_FAILURE_CACHE.pop(cached_id, None)
+            while len(_GDEWTF_AUTH_FAILURE_CACHE) > 2000:
+                _GDEWTF_AUTH_FAILURE_CACHE.pop(next(iter(_GDEWTF_AUTH_FAILURE_CACHE)))
         return result
+
+
+def _gdewtf_auth_unavailable(user_id: int, message: str) -> tuple[bool, str]:
+    # Cache only an unavailable verification, not a confirmed permission denial.
+    # Do not infer the result from a translated message or an emoji prefix.
+    _GDEWTF_AUTH_FAILURE_CACHE[user_id] = (time.monotonic(), message)
+    return False, message
 
 
 async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | None = None) -> tuple[bool, str]:
@@ -1279,10 +1293,8 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
     timeout = aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5)
 
     async def lookup(query: str) -> dict[str, Any]:
-        # Reuse the short positive GET cache. Evicting /mod before every lookup
-        # defeated the cache and made each command wait on the upstream API.
-        # Successful writes invalidate this snapshot; authorization still
-        # verifies the Telegram identity and re-evaluates controller rights.
+        # Do not reuse the generic profile GET cache for permission checks.
+        # The separate short-lived, verified access cache above handles bursts.
         return await _api("GET", "/mod", params={"q": query}, request_timeout=timeout, skip_cache=True)
 
     # Query the stable Telegram ID first. Try username only after a definitive
@@ -1299,7 +1311,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
                 api_errors.append(f"{query}:telegram_identity_mismatch")
         else:
             api_errors.append(f"{query}:{error}")
-            if error in {"api_unavailable", "unauthorized", "invalid_api_response"}:
+            if error not in {"not_found", "not_a_moderator"}:
                 transport_failure = response
 
     if mod is None and transport_failure is None and username:
@@ -1314,7 +1326,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
                 api_errors.append(f"{query}:telegram_identity_mismatch")
         else:
             api_errors.append(f"{query}:{error}")
-            if error in {"api_unavailable", "unauthorized", "invalid_api_response"}:
+            if error not in {"not_found", "not_a_moderator"}:
                 transport_failure = response
 
     # Only a definitive miss permits a directory fallback; outages fail closed quickly.
@@ -1346,16 +1358,16 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
         )
         detail = str(transport_failure.get("detail") or "")
         if detail == "timeout":
-            return False, (
+            return _gdewtf_auth_unavailable(user_id,
                 "⛔ Нет подтверждённых прав на эту команду: GDE.WTF не ответил на проверку доступа. "
                 "Команда не выполнена. Это не доказывает отсутствие прав — повтори позже."
             )
         if detail == "connection":
-            return False, (
+            return _gdewtf_auth_unavailable(user_id,
                 "⛔ Нет подтверждённых прав на эту команду: нет соединения с GDE.WTF. "
                 "Команда не выполнена; доступ не предоставлен без проверки."
             )
-        return False, (
+        return _gdewtf_auth_unavailable(user_id,
             "⛔ Нет подтверждённых прав на эту команду: проверка GDE.WTF не завершилась. "
             "Команда не выполнена; доступ не предоставлен без проверки. "
             + _error_text(transport_failure)
@@ -1391,7 +1403,7 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
                 "GDE.WTF RND mapping unavailable: telegram_id=%s action=%s error=%s",
                 user_id, action, directory.get("error"),
             )
-            return False, (
+            return _gdewtf_auth_unavailable(user_id,
                 "⛔ Не удалось проверить права: GDE.WTF не предоставил привязку Telegram к RND-коду. "
                 "Команда не выполнена."
             )
@@ -1424,10 +1436,13 @@ async def _gdewtf_authorize_locked(user_id: int, action: str, username: str | No
             "GDE.WTF RND permission lookup failed: telegram_id=%s rnd=%s action=%s error=%s",
             user_id, public_code, action, rnd_response.get("error"),
         )
-        return False, (
+        message = (
             "⛔ Не удалось подтвердить права профиля "
             f"<code>{_clean(public_code)}</code> через GDE.WTF. Команда не выполнена."
         )
+        if not rnd_response.get("ok") and rnd_response.get("error") not in {"not_found", "not_a_moderator"}:
+            return _gdewtf_auth_unavailable(user_id, message)
+        return False, message
     verified_code = _gdewtf_public_code(rnd_profile)
     if verified_code != public_code or not _gdewtf_profile_matches_telegram(rnd_profile, user_id, username):
         log_gdewtf.warning(
@@ -1782,9 +1797,15 @@ async def gdewtf_command(message: Message) -> None:
             if message.chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
                 await _gdewtf_safe_answer(message, "ℹ️ Команду <code>!модеры</code> нужно запускать в Telegram-группе.")
                 return
-            data = await _api("GET", "/mods")
+            data = await _api(
+                "GET", "/mods",
+                request_timeout=aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5),
+            )
             if not data.get("ok"):
-                await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
+                await _gdewtf_safe_answer(message, "⚠️ Сверка не выполнена: " + _error_text(data))
+                return
+            if data.get("stale_cache"):
+                await _gdewtf_safe_answer(message, "⚠️ Сверка не выполнена: GDE.WTF не предоставил актуальный список модераторов. Повтори позже.")
                 return
             mods = _gdewtf_extract_mods(data)
             # Deduplicate the API directory in case the response wraps the same
