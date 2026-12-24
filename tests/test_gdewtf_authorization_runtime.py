@@ -7,6 +7,7 @@ import ast
 import asyncio
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import time
@@ -60,7 +61,7 @@ def load_integration():
     if names:
         raise AssertionError(f"Missing integration definitions: {names}")
     ns = {
-        "asyncio": asyncio, "aiohttp": aiohttp, "json": json, "re": re,
+        "asyncio": asyncio, "aiohttp": aiohttp, "json": json, "re": re, "os": os,
         "time": time, "weakref": weakref, "escape": escape,
         "API_KEY": "test-key-not-real", "OWNER_ID": 9999,
         "log_gdewtf": logging.getLogger("test.gdewtf"),
