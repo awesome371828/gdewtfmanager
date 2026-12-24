@@ -2264,7 +2264,7 @@ async def gdewtf_command(message: Message) -> None:
             # Reason is optional in the command. The external API requires a
             # non-empty reason, so use a default only in the API payload.
             api_reason = reason or "Выдал варн"
-            data = await _gdewtf_write(message, action, q, "/warn", body={"q": q, "reason": api_reason, "by": f"GDE.WTF / {message.from_user.id}"})
+            data = await _gdewtf_write(message, action, q, "/warn", body={"q": q, "reason": api_reason, "by": f"GDE.WTF / {message.from_user.id}", "expires_in_days": 14})
             if not data.get("ok") and data.get("error") == "api_unavailable" and data.get("detail") == "timeout":
                 _gdewtf_invalidate_api_cache()
                 verify = await _api(

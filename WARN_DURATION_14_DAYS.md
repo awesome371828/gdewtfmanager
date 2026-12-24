@@ -11,5 +11,7 @@ continue working but local warning issuance fails closed with a readable error.
 Grant ownership / deploy the SQL function with appropriate privileges and restart.
 
 The SQL ledger, user-facing warning displays, and automatic 3-warning threshold
-now use the same mixed-duration rules. This change does not alter the external
-GDE.WTF `POST /warn` endpoint; its expiration policy is owned by that API.
+now use the same mixed-duration rules. The external GDE.WTF `POST /warn`
+request for `!варн` also sends `expires_in_days=14`, but its actual expiry
+remains controlled by the external server. This cannot be guaranteed or verified
+until the upstream backend explicitly honors that field.

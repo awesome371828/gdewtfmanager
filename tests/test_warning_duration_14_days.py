@@ -29,6 +29,11 @@ class WarningDurationTests(unittest.TestCase):
         self.assertIn('result.get("duration_days") != _WARN_DURATION_DAYS', body)
         self.assertIn('Варн действует 14 дней', body)
 
+    def test_external_warn_payload_requests_fourteen_days(self):
+        start = SOURCE.index('api_reason = reason or "Выдал варн"')
+        end = SOURCE.index('if not data.get("ok")', start)
+        self.assertIn('"expires_in_days": 14', SOURCE[start:end])
+
     def test_sql_migration_is_scoped_to_warning_function(self):
         source = SOURCE[SOURCE.index("def _ensure_warn_duration_schema"):SOURCE.index("def _warn_expiration_days")]
         self.assertIn("cur.execute(match.group(0))", source)
