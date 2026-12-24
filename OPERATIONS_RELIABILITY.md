@@ -66,6 +66,19 @@ DNS/TLS connectivity from the bot host, and API server logs. Confirm that the
 API key is configured; do not log the key. After deploying, try `!ping`, then
 `!города` and `!модеры`, and review the endpoint latency metrics.
 
+## Moderator audit and Telegram rate limits
+
+The moderator cross-check sends bounded getChatMember queries (1.5 s each)
+with limited concurrency. Each of its two phases (known users and panel-only
+users) has a 4-second wall-clock budget. Any unfinished or failed lookup is
+reported as **unverified**, never as a confirmed absent participant. Telegram
+cannot enumerate the entire member roster, so the audit is necessarily partial.
+Avoid rerunning the audit rapidly, especially in large groups.
+
+Mutating API calls have an independent circuit breaker from read-only endpoints.
+A timed-out POST is still an **uncertain** operation: never automatically retry
+until an authoritative status check confirms the previous mutation's outcome.
+
 ## Latency profiling
 
 The bot logs slow Telegram updates, Telegram Bot API calls, GDE.WTF HTTP calls,

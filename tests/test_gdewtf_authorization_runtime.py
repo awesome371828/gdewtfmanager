@@ -28,7 +28,7 @@ def load_integration():
         "_GDEWTF_API_CACHE", "_GDEWTF_API_CACHE_TTL", "_GDEWTF_API_CACHE_LOCK",
         "_GDEWTFAPICircuitBreaker", "_GDEWTF_API_CIRCUIT",
         "_GDEWTF_CITY_API_CIRCUIT", "_GDEWTF_PROFILE_API_CIRCUIT",
-        "_GDEWTF_MODS_API_CIRCUIT",
+        "_GDEWTF_MODS_API_CIRCUIT", "_GDEWTF_WRITE_API_CIRCUIT",
         "_gdewtf_cache_key", "_gdewtf_invalidate_api_cache", "_gdewtf_stale_read",
         "_api_request", "_api", "_GDEWTF_API_INFLIGHT",
         "_GDEWTF_ACCESS_CACHE", "_GDEWTF_ACCESS_CACHE_TTL", "_GDEWTF_AUTH_LOCKS",
