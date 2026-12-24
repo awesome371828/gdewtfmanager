@@ -10,7 +10,11 @@ SOURCE = (ROOT / "iris.py").read_text(encoding="utf-8")
 class RuntimeReliabilityRegressionTests(unittest.TestCase):
     def test_gdewtf_api_circuit_breaker_is_wired_into_requests(self):
         self.assertIn("class _GDEWTFAPICircuitBreaker", SOURCE)
-        self.assertIn('circuit = _GDEWTF_CITY_API_CIRCUIT if normalized_path == "/cities" else _GDEWTF_API_CIRCUIT', SOURCE)
+        self.assertIn('if normalized_path == "/cities":', SOURCE)
+        self.assertIn('circuit = _GDEWTF_CITY_API_CIRCUIT', SOURCE)
+        self.assertIn('elif method.upper() == "GET" and normalized_path == "/mod":', SOURCE)
+        self.assertIn('circuit = _GDEWTF_PROFILE_API_CIRCUIT', SOURCE)
+        self.assertIn('circuit = _GDEWTF_API_CIRCUIT', SOURCE)
         self.assertIn("_GDEWTF_CITY_API_CIRCUIT = _GDEWTFAPICircuitBreaker()", SOURCE)
         self.assertIn("circuit.allow()", SOURCE)
         self.assertIn("circuit.failure()", SOURCE)
@@ -135,7 +139,7 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         end = SOURCE.index("async def _gdewtf_authorize_locked", start)
         body = SOURCE[start:end]
         self.assertNotIn('str(user_id) == str(OWNER_ID)', body)
-        guard = 'if action not in _GDEWTF_READONLY_ACTIONS and str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS:'
+        guard = 'if action in _GDEWTF_COMMAND_ACTIONS and str(user_id) in _GDEWTF_CONTROLLER_TELEGRAM_IDS:'
         self.assertIn(guard, body)
         self.assertIn('return True, ""', body[body.index(guard):body.index("lock = _GDEWTF_AUTH_LOCKS")])
         tree = ast.parse(SOURCE)

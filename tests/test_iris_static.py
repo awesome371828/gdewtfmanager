@@ -586,7 +586,7 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         auth = self.source[start:end]
         self.assertIn('timeout = aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5)', auth)
         self.assertIn("allow one bounded 6s lookup", auth)
-        self.assertIn('error in {"api_unavailable", "unauthorized", "invalid_api_response"}', auth)
+        self.assertIn('error not in {"not_found", "not_a_moderator"}', auth)
         self.assertIn('if mod is None and transport_failure is None and username:', auth)
         self.assertIn('cached = _GDEWTF_ACCESS_CACHE.get(user_id)', auth)
         self.assertIn('query = str(user_id)', auth)
@@ -773,12 +773,7 @@ class PearCMStaticRegressionTests(unittest.TestCase):
             node for node in self.tree.body
             if isinstance(node, ast.FunctionDef) and node.name == "_gdewtf_stale_read"
         )
-        api_node = next(
-            node for node in self.tree.body
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_api"
-        )
-        source_lines = self.source.splitlines()
-        stale_helper = "\n".join(source_lines[stale_node.lineno - 1:api_node.lineno - 1])
+        stale_helper = ast.get_source_segment(self.source, stale_node)
         self.assertNotIn('"/mod"', stale_helper)
         self.assertIn('result["stale_cache"] = True', stale_helper)
 
