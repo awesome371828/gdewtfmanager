@@ -1939,13 +1939,15 @@ async def gdewtf_command(message: Message) -> None:
             # Keep the Telegram update bounded even for a very large historic roster.
             # Unfinished checks must never be treated as confirmed departures.
             member_tasks = [asyncio.create_task(verify_member(row)) for row in known.values()]
-            done, pending = await asyncio.wait(member_tasks, timeout=4.0)
+            done, pending = await asyncio.wait(member_tasks, timeout=4.0) if member_tasks else (set(), set())
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
-            verified = [task.result() for task in done if not task.cancelled() and task.exception() is None]
-            verified.extend((row, None) for row, task in zip(known.values(), member_tasks) if task not in done)
+            verified = [
+                (row, None) if task not in done or task.cancelled() or task.exception() else task.result()
+                for row, task in zip(known.values(), member_tasks)
+            ]
             unknown_membership = 0
             membership_by_id: dict[int, bool | None] = {}
             for row, is_current in verified:
@@ -2041,19 +2043,15 @@ async def gdewtf_command(message: Message) -> None:
                 asyncio.create_task(verify_panel_member(uid, mod))
                 for uid, mod in panel_ids.items()
             ]
-            panel_done, panel_pending = await asyncio.wait(panel_tasks, timeout=4.0)
+            panel_done, panel_pending = await asyncio.wait(panel_tasks, timeout=4.0) if panel_tasks else (set(), set())
             for task in panel_pending:
                 task.cancel()
             if panel_pending:
                 await asyncio.gather(*panel_pending, return_exceptions=True)
             panel_checks = [
-                task.result() for task in panel_done
-                if not task.cancelled() and task.exception() is None
+                (uid, mod, None) if task not in panel_done or task.cancelled() or task.exception() else task.result()
+                for (uid, mod), task in zip(panel_ids.items(), panel_tasks)
             ]
-            panel_checks.extend(
-                (uid, mod, None) for (uid, mod), task in zip(panel_ids.items(), panel_tasks)
-                if task not in panel_done
-            )
             for uid, mod, is_member in panel_checks:
                 if is_member is False:
                     display = str(mod.get("nick") or mod.get("name") or mod.get("username") or mod.get("pub") or "Без имени")
