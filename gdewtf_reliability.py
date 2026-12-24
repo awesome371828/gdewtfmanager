@@ -126,6 +126,26 @@ def begin_gdewtf_operation(database: Any, *, event_key: str, chat_id: int,
     """Atomically claim a Telegram-originated GDE.WTF mutation exactly once."""
     with database.connect() as connection:
         with connection.cursor() as cursor:
+            if str(action).casefold() in {"варн", "warn"}:
+                # A GDE.WTF warning affects a global profile, not a single
+                # Telegram chat. Serialize claims by normalized target across
+                # all chat IDs and aliases to block concurrent duplicate POSTs.
+                normalized = str(target).strip().lstrip("@").casefold()
+                cursor.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('gdewtf-warn'), hashtext(%s))",
+                    (normalized,),
+                )
+                cursor.execute(
+                    """SELECT 1 FROM public.bot_gdewtf_operation_journal
+                       WHERE action IN ('варн', 'warn')
+                         AND lower(ltrim(target, '@')) = %s
+                         AND status IN ('started', 'uncertain')
+                         AND updated_at > now() - interval '30 minutes'
+                       LIMIT 1""",
+                    (normalized,),
+                )
+                if cursor.fetchone() is not None:
+                    return False
             cursor.execute(
                 """INSERT INTO public.bot_gdewtf_operation_journal
                    (event_key, chat_id, message_id, actor_id, action, target,

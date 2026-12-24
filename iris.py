@@ -2249,49 +2249,21 @@ async def gdewtf_command(message: Message) -> None:
                 await _gdewtf_safe_answer(message, "Укажи @username/Telegram ID или ответь на сообщение участника командой <code>!варн</code>. Причина необязательна.")
                 return
             q, reason = rest[0], " ".join(rest[1:]).strip()
-            # Capture the count before the write. If the API commits the warning
-            # but its POST response times out, read-after-write verification avoids
-            # falsely reporting failure and avoids blindly repeating a non-idempotent POST.
-            before_mod = resolved_target_profile if isinstance(resolved_target_profile, dict) else {}
-            before_count_known = bool(
-                "warns_count" in before_mod or isinstance(before_mod.get("warns"), list)
-            )
-            try:
-                before_count = int(before_mod.get("warns_count") or len(before_mod.get("warns") or []))
-            except (TypeError, ValueError):
-                before_count_known = False
-                before_count = 0
-            # Reason is optional in the command. The external API requires a
-            # non-empty reason, so use a default only in the API payload.
+            # A POST may complete upstream even if its response times out.
+            # Do NOT issue a second /mod request here: that used to create an
+            # 8–10 second timeout chain without proving which warning was sent.
+            # The durable operation journal records an uncertain result and
+            # blocks immediate cross-message duplicates for the same target.
             api_reason = reason or "Выдал варн"
-            data = await _gdewtf_write(message, action, q, "/warn", body={"q": q, "reason": api_reason, "by": f"GDE.WTF / {message.from_user.id}", "expires_in_days": 14})
-            if not data.get("ok") and data.get("error") == "api_unavailable" and data.get("detail") == "timeout":
-                _gdewtf_invalidate_api_cache()
-                verify = await _api(
-                    "GET", "/mod", params={"q": q},
-                    request_timeout=aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5),
-                )
-                verify_mod = verify.get("mod") if verify.get("ok") and isinstance(verify.get("mod"), dict) else {}
-                after_count_known = bool(
-                    verify.get("ok")
-                    and isinstance(verify_mod, dict)
-                    and ("warns_count" in verify_mod or isinstance(verify_mod.get("warns"), list))
-                )
-                try:
-                    after_count = int(verify_mod.get("warns_count") or len(verify_mod.get("warns") or []))
-                except (TypeError, ValueError):
-                    after_count_known = False
-                    after_count = 0
-                if before_count_known and after_count_known and after_count > before_count:
-                    await _gdewtf_mark_operation(message, action, "succeeded", "confirmed_by_read_after_timeout")
-                    data = {"ok": True, "pub": verify_mod.get("pub") or q, "mod": verify_mod, "warns_count": after_count, "verified_after_timeout": True}
-                else:
-                    await _gdewtf_mark_operation(message, action, "uncertain", "warn_timeout_not_confirmed_by_profile_read")
-                    log_gdewtf.warning(
-                        "GDE.WTF /warn timed out; warning not confirmed for q=%r "
-                        "(before=%s known=%s after=%s known=%s)",
-                        q, before_count, before_count_known, after_count, after_count_known,
-                    )
+            data = await _gdewtf_write(
+                message, action, q, "/warn",
+                body={
+                    "q": q, "reason": api_reason,
+                    "by": f"GDE.WTF / {message.from_user.id}",
+                    "expires_in_days": 14,
+                },
+                request_timeout=aiohttp.ClientTimeout(total=4.0, connect=1.0, sock_read=3.0),
+            )
         elif action in {"снятьварн", "снять-варн", "анварн", "unwarn"}:
             if not rest:
                 await _gdewtf_safe_answer(message, "Формат: <code>!снятьварн @username [номер]</code> или ответь на сообщение командой <code>!снятьварн [номер]</code>. Без номера снимается первый варн.")
