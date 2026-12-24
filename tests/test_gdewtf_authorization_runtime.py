@@ -231,14 +231,14 @@ class AuthorizationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls, [("GET", "/api/ext/mods")] * 3 +
                          [("POST", "/api/ext/ban")])
 
-    async def test_interactive_audit_has_three_second_deadline(self):
+    async def test_interactive_audit_has_configurable_bounded_deadline(self):
         message = self.message("модеры")
         api = self.ns["_api"] = AsyncMock(return_value={
             "ok": False, "error": "api_unavailable", "detail": "timeout",
         })
         await self.ns["gdewtf_command"](message)
         self.assertEqual(api.await_args.args, ("GET", "/mods"))
-        self.assertEqual(api.await_args.kwargs["request_timeout"].total, 3.0)
+        self.assertEqual(api.await_args.kwargs["request_timeout"].total, 10.0)
         self.assertIn("Сверка не выполнена", self.ns["_gdewtf_safe_answer"].await_args.args[1])
         self.ns["bot"].get_chat_member.assert_not_awaited()
     async def test_ping_probes_telegram_and_gdewtf_independently(self):
