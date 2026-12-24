@@ -53,8 +53,10 @@ operator-approved retry. Do not auto-replay warn/ban/unban/remove requests.
 ## Upstream API timeouts and recovery
 
 The bot cannot repair an unresponsive `https://map.gde.wtf/api/ext` server.
-A timed-out `/mods` request stops interactive moderator auditing in approximately
-three seconds rather than doing membership comparisons against stale data.
+Moderator auditing allows up to 10 seconds for a fresh `/mods` response by default,
+configurable with `GDEWTF_MODS_AUDIT_TIMEOUT` (bounded to 3–20 seconds). The earlier
+3-second deadline could reject a healthy but slow upstream. Auditing still stops
+safely rather than using stale data.
 The `/mod`, `/mods`, `/cities`, and other API operations have separate circuit
 breakers, so a failed directory read does not block unrelated API operations.
 The optional public city-directory fallback is bounded to four seconds and runs
@@ -83,6 +85,18 @@ The `!ping` command probes Telegram Bot API and GDE.WTF `/ping` concurrently,
 using a 1.5-second Telegram deadline and 2-second external API deadline. It
 reports each result independently, so a failed upstream cannot mask a healthy
 Telegram connection. A network RTT of zero is not achievable.
+
+## Diagnose GDE.WTF connectivity from the bot host
+
+Run `python scripts/diagnose_api.py --timeout 8` inside the deployed bot
+container/host, using its already-configured GDEWTF_API_BASE and
+GDEWTF_API_KEY environment variables. The command performs a DNS lookup and
+one read-only HTTPS GET /ping; reports status/latency without printing credentials.
+A nonzero exit means the ping could not be confirmed. HTTP 401/403 suggests
+invalid or missing credentials; DNS failure suggests host name resolution; a
+timeout suggests upstream/network/proxy delay. It never issues moderation POSTs.
+If /ping works but /mods times out, examine the upstream /mods route, database
+query and reverse proxy on the API server: bot-side timeouts cannot fix them.
 
 ## Latency profiling
 

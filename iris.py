@@ -1827,9 +1827,13 @@ async def gdewtf_command(message: Message) -> None:
                 return
             data = await _api(
                 "GET", "/mods",
-                # Interactive audit: fail closed quickly rather than holding the
-                # Telegram update while the external directory is unavailable.
-                request_timeout=aiohttp.ClientTimeout(total=3.0, connect=1.0, sock_read=2.5),
+                # The earlier 3-second deadline rejected healthy but slow
+                # moderator directories. Keep this read bounded but allow
+                # upstream processing time; never use stale data for an audit.
+                request_timeout=aiohttp.ClientTimeout(
+                    total=max(3.0, min(20.0, float(os.getenv("GDEWTF_MODS_AUDIT_TIMEOUT", "10")))),
+                    connect=2.0, sock_read=9.0,
+                ),
             )
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ Сверка не выполнена: " + _error_text(data))
