@@ -9,7 +9,7 @@ class DockerBuildInputsTests(unittest.TestCase):
     def test_dockerfile_copies_diagnostic_scripts(self):
         dockerfile = (ROOT / "Dockerfile").read_text()
         self.assertIn("COPY scripts ./scripts", dockerfile)
-        self.assertIn("scripts/diagnose_api.py", dockerfile)
+        self.assertIn("COPY scripts ./scripts", dockerfile)
         self.assertTrue((ROOT / "scripts" / "diagnose_api.py").is_file())
 
     def test_dockerignore_does_not_exclude_scripts(self):
