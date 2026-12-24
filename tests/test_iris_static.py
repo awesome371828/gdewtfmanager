@@ -494,9 +494,9 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn("message.reply_to_message.from_user", body)
         self.assertIn('"журнал", "лог", "log"', body)
         self.assertIn('"снятьварны", "снять-варны", "warnclear"', body)
-        self.assertIn('body={"q": q, "reason": api_reason, "by":', body)
+        self.assertIn('"q": q, "reason": api_reason,', body)
         self.assertIn('api_reason = reason or "Выдал варн"', body)
-        self.assertIn('verified_after_timeout', body)
+        self.assertNotIn('verified_after_timeout', body)
         self.assertIn('await _gdewtf_safe_answer(message,', body)
 
     def test_gdewtf_api_commands_require_bang_prefix(self):
@@ -571,8 +571,8 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn('data["ok"] = False', self.source)
         self.assertIn("не возвращает общее число всех участников", self.source)
         self.assertNotIn('for endpoint in ("/stats", "/people", "/users")', self.source)
-        self.assertIn("before_mod = resolved_target_profile if isinstance(resolved_target_profile, dict) else {}", self.source)
-        self.assertIn("request_timeout=aiohttp.ClientTimeout(total=4.0, connect=1.0, sock_read=3.0)", self.source)
+        self.assertIn('if data.get("operation_uncertain"):', self.source)
+        self.assertIn("request_timeout=aiohttp.ClientTimeout(total=7.0, connect=2.0, sock_read=6.0)", self.source)
         self.assertIn("def _gdewtf_extract_city_rows(", self.source)
         self.assertIn('("cities", "items", "results", "locations", "towns")', self.source)
         self.assertIn('city.get("region_name") or city.get("oblast")', self.source)
