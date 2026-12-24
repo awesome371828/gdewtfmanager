@@ -1709,15 +1709,35 @@ async def gdewtf_command(message: Message) -> None:
             return
 
         if action in {"ping", "пинг"}:
-            data = await _api("GET", "/ping")
-            if data.get("ok"):
-                await _gdewtf_safe_answer(message, 
-                    "✅ <b>GDE.WTF API доступен</b>\n"
-                    f"Сервис: {_clean(data.get('service'))} · v{_clean(data.get('v'))}\n"
-                    f"Модераторов: {_clean(data.get('mods'))} · городов: {_clean(data.get('cities'))}"
-                )
-            else:
-                await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
+            # Independent, concurrent probes: slow upstream reads must never
+            # hide the fact that Telegram Bot API is healthy (or vice versa).
+            async def ping_gdewtf() -> str:
+                started = time.monotonic()
+                try:
+                    data = await _api(
+                        "GET", "/ping", skip_cache=True,
+                        request_timeout=aiohttp.ClientTimeout(total=2.0, connect=0.8, sock_read=1.5),
+                    )
+                    elapsed = (time.monotonic() - started) * 1000
+                    if data.get("ok"):
+                        return f"✅ GDE.WTF API: {elapsed:.0f} мс"
+                    return f"⚠️ GDE.WTF API: {_clean(data.get('detail') or data.get('error'))} ({elapsed:.0f} мс)"
+                except Exception as exc:
+                    log_gdewtf.warning("GDE.WTF ping probe failed: %s", type(exc).__name__)
+                    return "⚠️ GDE.WTF API: соединение недоступно"
+
+            async def ping_telegram() -> str:
+                started = time.monotonic()
+                try:
+                    await bot.get_me(request_timeout=1.5)
+                    return f"✅ Telegram Bot API: {(time.monotonic() - started) * 1000:.0f} мс"
+                except Exception as exc:
+                    log_gdewtf.warning("Telegram ping probe failed: %s", type(exc).__name__)
+                    return "⚠️ Telegram Bot API: соединение недоступно"
+
+            gde_status, tg_status = await asyncio.gather(ping_gdewtf(), ping_telegram())
+            await _gdewtf_safe_answer(message,
+                "📡 <b>Состояние соединений</b>\n" + gde_status + "\n" + tg_status)
             return
 
         if action in {"профиль", "who", "mod", "варны", "кто", "статус", "права"}:

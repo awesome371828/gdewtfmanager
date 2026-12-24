@@ -79,6 +79,11 @@ Mutating API calls have an independent circuit breaker from read-only endpoints.
 A timed-out POST is still an **uncertain** operation: never automatically retry
 until an authoritative status check confirms the previous mutation's outcome.
 
+The `!ping` command probes Telegram Bot API and GDE.WTF `/ping` concurrently,
+using a 1.5-second Telegram deadline and 2-second external API deadline. It
+reports each result independently, so a failed upstream cannot mask a healthy
+Telegram connection. A network RTT of zero is not achievable.
+
 ## Latency profiling
 
 The bot logs slow Telegram updates, Telegram Bot API calls, GDE.WTF HTTP calls,
