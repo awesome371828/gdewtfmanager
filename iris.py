@@ -3502,6 +3502,40 @@ def set_warns(chat_id: int, user_id: int, amount: int) -> int:
     return new_count
 
 _WARN_RECENT: dict[tuple[int, int, int], float] = {}
+_WARN_DURATION_DAYS = 14
+_WARN_DURATION_SCHEMA_READY = False
+
+
+def _ensure_warn_duration_schema(database: PostgresClient) -> None:
+    """Upgrade only the warning RPC, safely preserving other PostgreSQL objects.
+
+    The bot will fail closed for chat warnings if this migration is unavailable.
+    """
+    schema_path = os.path.join(os.path.dirname(__file__), "schema.sql")
+    with open(schema_path, "r", encoding="utf-8") as handle:
+        schema_source = handle.read()
+    match = re.search(
+        r"create or replace function public\.pear_issue_warning\([\s\S]*?\n\$\$;",
+        schema_source, flags=re.IGNORECASE,
+    )
+    if not match or "expires_in_days=14" not in match.group(0):
+        raise RuntimeError("The 14-day warning SQL migration is missing")
+    with database.connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(match.group(0))
+            cur.execute(
+                "SELECT pg_get_functiondef('public.pear_issue_warning(bigint,bigint,bigint,text)'::regprocedure) AS definition"
+            )
+            row = cur.fetchone()
+            definition = row.get("definition", "") if isinstance(row, dict) else row[0]
+            if "expires_in_days=14" not in definition:
+                raise RuntimeError("The 14-day warning function could not be verified")
+
+
+def _warn_expiration_days(details: Any) -> int:
+    """New issued warnings last 14 days; historical warnings remain 7."""
+    return 14 if re.search(r"expires_in_days=14(?:\b|$)", str(details or "")) else 7
+
 
 def _clean_warning_reason(details: Any) -> str:
     """Remove legacy storage metadata and a duplicated target token from warning reasons."""
@@ -3518,8 +3552,8 @@ def _clean_warning_reason(details: Any) -> str:
 
 
 def active_warn_entries(chat_id: int, user_id: int | None = None) -> list[dict[str, Any]]:
-    """Return warnings still active now; each warning expires exactly seven days after creation."""
-    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    """Rebuild active warnings; new 14-day and legacy 7-day periods coexist."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=_WARN_DURATION_DAYS)
     filters: dict[str, Any] = {"chat_id": chat_id}
     if user_id is not None:
         filters["target_id"] = user_id
@@ -3540,6 +3574,9 @@ def active_warn_entries(chat_id: int, user_id: int | None = None) -> list[dict[s
     timeline.sort(key=lambda item: item[0])
     active: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for stamp, row in timeline:
+        # Expired events must not affect later removals of active warnings.
+        for uid in list(active):
+            active[uid] = [entry for entry in active[uid] if entry["expires_at"] > stamp]
         target_id = row.get("target_id")
         if target_id is None:
             continue
@@ -3552,7 +3589,7 @@ def active_warn_entries(chat_id: int, user_id: int | None = None) -> list[dict[s
             details = str(row.get("details") or "")
             active[uid].append({
                 "user_id": uid, "actor_id": int(row.get("actor_id") or 0),
-                "created_at": stamp, "expires_at": stamp + timedelta(days=7),
+                "created_at": stamp, "expires_at": stamp + timedelta(days=_warn_expiration_days(details)),
                 "reason": _clean_warning_reason(details),
             })
         elif action == "unwarn":
@@ -4422,7 +4459,7 @@ async def my_warns(message: Message) -> None:
         body = f"👤 {display}\n\n" + "\n\n".join(cards)
     await message.answer(format_panel(
         "МОИ ПРЕДУПРЕЖДЕНИЯ",
-        f"{body}\n\n<i>Активно: {len(entries)} · срок каждого варна — 7 дней</i>",
+        f"{body}\n\n<i>Активно: {len(entries)} · новые варны — 14 дней, прежние — 7 дней</i>",
         "Модерация · личная сводка",
     ))
 
@@ -4476,7 +4513,7 @@ async def chat_warns(message: Message) -> None:
     tail = f"\n\n<i>Показаны первые 50 из {len(entries)}.</i>" if len(entries) > 50 else ""
     await message.answer(format_panel(
         "ДЕЙСТВУЮЩИЕ ВАРНЫ ЧАТА",
-        "\n\n".join(lines) + tail + f"\n\n<i>Сейчас активно: {len(entries)} · срок варна — 7 дней</i>",
+        "\n\n".join(lines) + tail + f"\n\n<i>Сейчас активно: {len(entries)} · новые варны — 14 дней, прежние — 7 дней</i>",
         "Модерация · данные этого чата",
     ))
 
@@ -5266,7 +5303,10 @@ async def warn_cmd(message: Message) -> None:
     if not explicit_target and not message.reply_to_message:
         reason_tokens = target_tokens[1:]
     reason = await _reason_from_preset(message.chat.id, "warn", " ".join(reason_tokens).strip() or "не указана")
-    # Each warning expires after seven days.
+    # New warnings expire after fourteen days (legacy warnings keep seven).
+    if not _WARN_DURATION_SCHEMA_READY:
+        await message.answer("⚠️ Варн не выдан: PostgreSQL ещё не подтвердил обновление срока до 14 дней.")
+        return
     # The RPC locks the target row and writes the audit event + profile counter
     # in one Postgres transaction, so concurrent moderators cannot lose a warning.
     try:
@@ -5283,7 +5323,7 @@ async def warn_cmd(message: Message) -> None:
         result = response.data
         if isinstance(result, list):
             result = result[0] if result else None
-        if not isinstance(result, dict) or not result.get("ok"):
+        if not isinstance(result, dict) or not result.get("ok") or result.get("duration_days") != _WARN_DURATION_DAYS:
             raise RuntimeError(f"warning RPC returned unexpected result: {result!r}")
         rpc_before = int(result.get("before_count") or 0)
         rpc_count = int(result.get("active_count") or (rpc_before + 1))
@@ -5318,7 +5358,7 @@ async def warn_cmd(message: Message) -> None:
     if count_verified:
         result_text = (
             f"⚠️ {mention(target[0], target[1])} получил предупреждение <b>{count}/3</b>. "
-            f"Причина: <b>{escape(reason[:300])}</b>.\n👮 Модератор: {actor}. Варн действует 7 дней."
+            f"Причина: <b>{escape(reason[:300])}</b>.\n👮 Модератор: {actor}. Варн действует 14 дней."
         )
     else:
         result_text = (
@@ -5341,11 +5381,11 @@ async def warn_cmd(message: Message) -> None:
                 return
             await bot.ban_chat_member(message.chat.id, target[0])
             audit(message.chat.id, message.from_user.id if message.from_user else 0, "auto_ban", target[0],
-                  f"3 active warnings in 7 days; reason={reason}")
+                  f"3 active warnings in 14 days; reason={reason}")
             await message.answer(format_panel(
                 "АВТОМАТИЧЕСКАЯ БЛОКИРОВКА",
                 f"⛔ Участник: {mention(target[0], target[1])}\n"
-                "Основание: <b>3 действующих предупреждения за 7 дней</b>.",
+                "Основание: <b>3 действующих предупреждения за 14 дней</b>.",
                 "Автомодерация · порог предупреждений достигнут",
             ))
         except Exception as exc:
@@ -5363,7 +5403,7 @@ async def unwarn_cmd(message: Message) -> None:
         return
     count = await asyncio.to_thread(active_warn_count, message.chat.id, target[0])
     if count <= 0:
-        await message.answer(f"ℹ️ У {mention(target[0], target[1])} нет действующих предупреждений за последние 7 дней.")
+        await message.answer(f"ℹ️ У {mention(target[0], target[1])} нет действующих предупреждений за последние 14 дней.")
         return
     new_count = max(0, count - 1)
     ledger_saved = await audit_wait(message.chat.id, message.from_user.id if message.from_user else 0, "unwarn", target[0], f"warns={new_count}")
@@ -9479,7 +9519,7 @@ async def _configure_telegram_menu(
 
 
 async def main() -> None:
-    global _SCHEMA_PROBLEMS, _GDEWTF_CITY_DIRECTORY_TASK
+    global _SCHEMA_PROBLEMS, _GDEWTF_CITY_DIRECTORY_TASK, _WARN_DURATION_SCHEMA_READY
     log.info("GDE.WTF build tag: gdewtf-city-swr-20261204-r1")
     # Do not change Telegram bot profile fields on every process start. Telegram
     # rate-limits setMyName/setMyDescription; branding should be configured once
@@ -9491,6 +9531,13 @@ async def main() -> None:
     # GDE.WTF mutation journal write. run_forever applies bounded restart backoff.
     await asyncio.to_thread(ensure_reliability_schema, db)
     log.info("Persistent Telegram update and GDE.WTF operation journals are ready")
+    try:
+        await asyncio.to_thread(_ensure_warn_duration_schema, db)
+        _WARN_DURATION_SCHEMA_READY = True
+        log.info("Chat warnings now expire after 14 days; legacy warnings retain 7 days")
+    except Exception:
+        _WARN_DURATION_SCHEMA_READY = False
+        log.exception("Warning duration schema migration failed; local warning issuance disabled")
     try:
         schema_problems = await asyncio.to_thread(check_schema, db)
         _SCHEMA_PROBLEMS = list(schema_problems)

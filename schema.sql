@@ -595,35 +595,46 @@ returns jsonb
 language plpgsql
 security definer
 set search_path = public
-as $$
+as $
 declare
     v_before integer := 0;
     v_count integer := 0;
     v_now timestamptz := now();
-    v_cutoff timestamptz := now() - interval '7 days';
+    v_cutoff timestamptz := now() - interval '14 days';
     v_row record;
+    -- Store expiration timestamps so legacy 7-day warnings keep their expiry.
     v_active timestamptz[] := array[]::timestamptz[];
+    v_duration integer;
 begin
     if p_chat_id is null or p_actor_id is null or p_target_id is null or p_target_id = 0 then
         return jsonb_build_object('ok', false, 'reason', 'invalid_request');
     end if;
 
-    -- Serialize warning changes for this chat/member, including simultaneous moderators.
     perform pg_advisory_xact_lock(hashtext(p_chat_id::text), hashtext(p_target_id::text));
 
-    -- Rebuild the active warning ledger: warnings expire after seven days;
-    -- unwarn removes one warning and clearwarns removes all prior active warnings.
+    -- Replay events in timestamp order. Expire old warnings before applying
+    -- an unwarn so the removal targets the latest *active* warning.
     for v_row in
-        select action, created_at
+        select action, created_at, details
         from public.bot_audit
         where chat_id = p_chat_id
           and target_id = p_target_id
           and action in ('warn', 'unwarn', 'clearwarns')
           and created_at >= v_cutoff
-        order by created_at asc
+        order by created_at asc, id asc
     loop
+        select coalesce(array_agg(expiry order by ord), array[]::timestamptz[])
+          into v_active
+        from unnest(v_active) with ordinality as active_warning(expiry, ord)
+        where expiry > v_row.created_at;
+
         if v_row.action = 'warn' then
-            v_active := array_append(v_active, v_row.created_at);
+            -- Existing warnings remain 7 days, new warnings explicitly store 14.
+            v_duration := case
+                when coalesce(v_row.details, '') ~ 'expires_in_days=14([;[:space:]]|$)' then 14
+                else 7
+            end;
+            v_active := array_append(v_active, v_row.created_at + make_interval(days => v_duration));
         elsif v_row.action = 'unwarn' then
             if coalesce(cardinality(v_active), 0) > 0 then
                 if cardinality(v_active) = 1 then
@@ -637,10 +648,15 @@ begin
         end if;
     end loop;
 
+    select coalesce(array_agg(expiry order by ord), array[]::timestamptz[])
+      into v_active
+    from unnest(v_active) with ordinality as active_warning(expiry, ord)
+    where expiry > v_now;
+
     v_before := coalesce(cardinality(v_active), 0);
     insert into public.bot_audit(chat_id, actor_id, action, target_id, details, created_at)
     values (p_chat_id, p_actor_id, 'warn', p_target_id,
-            left(coalesce(p_reason, ''), 500) || '; expires_in_days=7', v_now);
+            left(coalesce(p_reason, ''), 500) || '; expires_in_days=14', v_now);
 
     v_count := v_before + 1;
     insert into public.bot_users(user_id, chat_id, warns, rank, messages, first_name)
@@ -648,9 +664,10 @@ begin
     on conflict (user_id, chat_id) do update
        set warns = excluded.warns;
 
-    return jsonb_build_object('ok', true, 'before_count', v_before, 'active_count', v_count);
+    return jsonb_build_object('ok', true, 'before_count', v_before,
+                              'active_count', v_count, 'duration_days', 14);
 end;
-$$;
+$;
 -- Atomic clan membership changes; avoids duplicate membership and partial transfers.
 create or replace function public.pear_clan_action(
     p_action text,
