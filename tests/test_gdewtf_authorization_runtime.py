@@ -28,6 +28,7 @@ def load_integration():
         "_GDEWTF_API_CACHE", "_GDEWTF_API_CACHE_TTL", "_GDEWTF_API_CACHE_LOCK",
         "_GDEWTFAPICircuitBreaker", "_GDEWTF_API_CIRCUIT",
         "_GDEWTF_CITY_API_CIRCUIT", "_GDEWTF_PROFILE_API_CIRCUIT",
+        "_GDEWTF_MODS_API_CIRCUIT",
         "_gdewtf_cache_key", "_gdewtf_invalidate_api_cache", "_gdewtf_stale_read",
         "_api_request", "_api", "_GDEWTF_API_INFLIGHT",
         "_GDEWTF_ACCESS_CACHE", "_GDEWTF_ACCESS_CACHE_TTL", "_GDEWTF_AUTH_LOCKS",
@@ -195,6 +196,50 @@ class AuthorizationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(directory["ok"])
         self.assertEqual(calls, ["/api/ext/mod"] * 3 + ["/api/ext/mods"])
 
+
+    async def test_directory_circuit_does_not_block_mutating_endpoint(self):
+        calls = []
+        async def handler(request):
+            calls.append((request.method, request.path))
+            if request.path.endswith("/mods"):
+                await asyncio.sleep(0.10)
+            return web.json_response({"ok": True, "mods": []})
+
+        app = web.Application()
+        app.router.add_route("*", "/api/ext/{endpoint}", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        server = web.TCPSite(runner, "127.0.0.1", 0)
+        await server.start()
+        self.ns["API_BASE"] = f"http://127.0.0.1:{server._server.sockets[0].getsockname()[1]}/api/ext"
+        async def close_session():
+            if self.ns["_API_SESSION"] is not None:
+                await self.ns["_API_SESSION"].close()
+        self.addAsyncCleanup(close_session)
+
+        for _ in range(3):
+            result = await self.ns["_api"]("GET", "/mods", skip_cache=True,
+                                           request_timeout=aiohttp.ClientTimeout(total=0.03))
+            self.assertEqual(result["detail"], "timeout")
+        blocked = await self.ns["_api"]("GET", "/mods", skip_cache=True)
+        self.assertEqual(blocked["detail"], "circuit_open")
+        # Never retry a real mutation automatically; this is a local stub.
+        write = await self.ns["_api"]("POST", "/ban", body={"q": "RND-TEST", "ban": False})
+        self.assertTrue(write["ok"])
+        self.assertEqual(calls, [("GET", "/api/ext/mods")] * 3 +
+                         [("POST", "/api/ext/ban")])
+
+    async def test_interactive_audit_has_three_second_deadline(self):
+        message = self.message("модеры")
+        api = self.ns["_api"] = AsyncMock(return_value={
+            "ok": False, "error": "api_unavailable", "detail": "timeout",
+        })
+        await self.ns["gdewtf_command"](message)
+        self.assertEqual(api.await_args.args, ("GET", "/mods"))
+        self.assertEqual(api.await_args.kwargs["request_timeout"].total, 3.0)
+        self.assertIn("Сверка не выполнена", self.ns["_gdewtf_safe_answer"].await_args.args[1])
+        self.ns["bot"].get_chat_member.assert_not_awaited()
 
 if __name__ == "__main__":
     unittest.main()

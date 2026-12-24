@@ -181,6 +181,8 @@ _GDEWTF_CITY_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
 # A slow profile endpoint must not prevent a controller from using a healthy
 # moderator directory, diagnostics, or a separately journaled mutation.
 _GDEWTF_PROFILE_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
+# Directory timeouts must not open the circuit for unrelated reads/writes.
+_GDEWTF_MODS_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
 
 
 def _gdewtf_cache_key(path: str, params: dict[str, Any] | None) -> tuple[str, str]:
@@ -236,6 +238,8 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
         circuit = _GDEWTF_CITY_API_CIRCUIT
     elif method.upper() == "GET" and normalized_path == "/mod":
         circuit = _GDEWTF_PROFILE_API_CIRCUIT
+    elif method.upper() == "GET" and normalized_path == "/mods":
+        circuit = _GDEWTF_MODS_API_CIRCUIT
     else:
         circuit = _GDEWTF_API_CIRCUIT
     cache_ttl = _GDEWTF_API_CACHE_TTL.get(normalized_path, 0.0) if method == "GET" and not skip_cache else 0.0
@@ -992,7 +996,7 @@ async def _gdewtf_public_city_directory():
                 self.rows[city_id] = {"id": city_id, "name": name, "region": region}
 
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4.0, connect=1.0, sock_read=3.0)) as session:
             async with session.get("https://gde.wtf/cities") as response:
                 response.raise_for_status()
                 parser = CityParser()
@@ -1008,7 +1012,7 @@ async def _gdewtf_refresh_city_directory() -> tuple[list[dict[str, Any]], dict[s
     global _GDEWTF_CITY_DIRECTORY_CACHE
     data = await _api(
         "GET", "/cities",
-        request_timeout=aiohttp.ClientTimeout(total=8.0, connect=1.0, sock_read=6.5),
+        request_timeout=aiohttp.ClientTimeout(total=4.0, connect=1.0, sock_read=3.0),
     )
     if not data.get("ok"):
         public_rows = await _gdewtf_public_city_directory()
@@ -1799,7 +1803,9 @@ async def gdewtf_command(message: Message) -> None:
                 return
             data = await _api(
                 "GET", "/mods",
-                request_timeout=aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_read=4.5),
+                # Interactive audit: fail closed quickly rather than holding the
+                # Telegram update while the external directory is unavailable.
+                request_timeout=aiohttp.ClientTimeout(total=3.0, connect=1.0, sock_read=2.5),
             )
             if not data.get("ok"):
                 await _gdewtf_safe_answer(message, "⚠️ Сверка не выполнена: " + _error_text(data))

@@ -50,6 +50,22 @@ API does not expose a confirmed idempotency-key parameter. An uncertain write
 must be reconciled against an authoritative remote read before any
 operator-approved retry. Do not auto-replay warn/ban/unban/remove requests.
 
+## Upstream API timeouts and recovery
+
+The bot cannot repair an unresponsive `https://map.gde.wtf/api/ext` server.
+A timed-out `/mods` request stops interactive moderator auditing in approximately
+three seconds rather than doing membership comparisons against stale data.
+The `/mod`, `/mods`, `/cities`, and other API operations have separate circuit
+breakers, so a failed directory read does not block unrelated API operations.
+The optional public city-directory fallback is bounded to four seconds and runs
+in a background refresh task. Local city snapshots may be used for display,
+but cannot substitute for fresh API moderator authorization or reconciliation.
+
+If all endpoints fail, check upstream hosting, gateway/proxy timeouts, outbound
+DNS/TLS connectivity from the bot host, and API server logs. Confirm that the
+API key is configured; do not log the key. After deploying, try `!ping`, then
+`!города` and `!модеры`, and review the endpoint latency metrics.
+
 ## Latency profiling
 
 The bot logs slow Telegram updates, Telegram Bot API calls, GDE.WTF HTTP calls,
