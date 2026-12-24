@@ -359,8 +359,9 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
     except asyncio.TimeoutError as exc:
         circuit.failure()
         log_gdewtf.warning(
-            "GDE.WTF API timeout (%s %s, base=%s, total=%.1fs)",
-            method, path, API_BASE, (request_timeout or _TIMEOUT).total,
+            "GDE.WTF API timeout (%s %s, base=%s, elapsed=%.2fs, total=%.1fs, type=%s)",
+            method, path, API_BASE, time.monotonic() - request_started,
+            (request_timeout or _TIMEOUT).total, type(exc).__name__,
         )
         stale = _gdewtf_stale_read(cache_key, normalized_path) if cache_key is not None else None
         if stale is not None:
@@ -602,7 +603,7 @@ def _error_text(data: dict[str, Any]) -> str:
     messages = {
         "api_key_not_configured": "Не задан секрет GDEWTF_API_KEY в окружении хоста.",
         "operation_journal_unavailable": "Не удалось надёжно записать операцию в PostgreSQL. Изменение в GDE.WTF НЕ отправлялось.",
-        "duplicate_operation": "Эта операция с данного сообщения уже была отправлена или начата. Повтор заблокирован.",
+        "duplicate_operation": "Операция уже отправлена или её результат неизвестен. Повтор заблокирован. Проверь журнал GDE.WTF.",
         "api_unavailable": "GDE.WTF API временно недоступен или не ответил вовремя.",
         "rate_limited": "GDE.WTF временно ограничил частоту запросов.",
         "unauthorized": "Ключ GDE.WTF отклонён. Проверь GDEWTF_API_KEY.",
@@ -1016,7 +1017,7 @@ async def _gdewtf_refresh_city_directory() -> tuple[list[dict[str, Any]], dict[s
     global _GDEWTF_CITY_DIRECTORY_CACHE
     data = await _api(
         "GET", "/cities",
-        request_timeout=aiohttp.ClientTimeout(total=4.0, connect=1.0, sock_read=3.0),
+        request_timeout=aiohttp.ClientTimeout(total=12.0, connect=3.0, sock_read=10.0),
     )
     if not data.get("ok"):
         public_rows = await _gdewtf_public_city_directory()
@@ -1929,10 +1930,12 @@ async def gdewtf_command(message: Message) -> None:
                     log_gdewtf.debug("Optional project-link table unavailable", exc_info=True)
 
             # Admin list is directly queryable from Telegram, unlike ordinary members.
+            confirmed_admins: set[int] = set()
             try:
-                admins = await bot.get_chat_administrators(message.chat.id)
+                admins = await bot.get_chat_administrators(message.chat.id, request_timeout=2.0)
                 for item in admins:
                     u = item.user
+                    confirmed_admins.add(u.id)
                     add_known({"user_id": u.id, "username": u.username, "first_name": u.full_name, "_source": "администраторы Telegram"})
             except Exception:
                 log_gdewtf.warning("Could not fetch Telegram admins for moderator audit chat=%s", message.chat.id, exc_info=True)
@@ -1948,6 +1951,8 @@ async def gdewtf_command(message: Message) -> None:
             not_current = 0
             semaphore = asyncio.Semaphore(12)
             async def verify_member(row: dict[str, Any]) -> tuple[dict[str, Any], bool | None]:
+                if row["user_id"] in confirmed_admins:
+                    return row, True
                 async with semaphore:
                     try:
                         member = await bot.get_chat_member(message.chat.id, row["user_id"], request_timeout=1.5)
@@ -2262,8 +2267,10 @@ async def gdewtf_command(message: Message) -> None:
                     "by": f"GDE.WTF / {message.from_user.id}",
                     "expires_in_days": 14,
                 },
-                request_timeout=aiohttp.ClientTimeout(total=4.0, connect=1.0, sock_read=3.0),
+                request_timeout=aiohttp.ClientTimeout(total=7.0, connect=2.0, sock_read=6.0),
             )
+            if data.get("operation_uncertain"):
+                _gdewtf_invalidate_api_cache(preserve_access=True)
         elif action in {"снятьварн", "снять-варн", "анварн", "unwarn"}:
             if not rest:
                 await _gdewtf_safe_answer(message, "Формат: <code>!снятьварн @username [номер]</code> или ответь на сообщение командой <code>!снятьварн [номер]</code>. Без номера снимается первый варн.")

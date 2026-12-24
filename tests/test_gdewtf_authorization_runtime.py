@@ -146,6 +146,21 @@ class AuthorizationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             chat=SimpleNamespace(type="supergroup", id=-1001),
         )
 
+    async def test_uncertain_warn_does_not_read_or_retry(self):
+        api = self.ns["_api"] = AsyncMock()
+        write = self.ns["_gdewtf_write"] = AsyncMock(return_value={
+            "ok": False, "error": "api_unavailable", "operation_uncertain": True,
+        })
+        cache = self.ns["_GDEWTF_API_CACHE"]
+        cache[("/mod", "test")] = (0, {})
+        await self.ns["gdewtf_command"](self.message("варн @testname причина"))
+        write.assert_awaited_once()
+        self.assertEqual(write.await_args.args[3], "/warn")
+        self.assertEqual(write.await_args.kwargs["body"]["expires_in_days"], 14)
+        api.assert_not_awaited()
+        self.assertFalse(cache)
+        self.assertIn("НЕ повторяй", self.ns["_gdewtf_safe_answer"].await_args.args[1])
+
     async def test_audit_uses_only_directory_and_never_uses_stale_fallback(self):
         for action in ("модеры", "сверка"):
             message = self.message(action)
@@ -161,12 +176,14 @@ class AuthorizationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_audit_completes_for_controller_with_healthy_directory(self):
         message = self.message("модеры")
+        self.ns["bot"].get_chat_administrators.return_value = [SimpleNamespace(user=message.from_user)]
         api = self.ns["_api"] = AsyncMock(return_value={
             "ok": True, "mods": [{"tg_id": message.from_user.id, "pub": "RND-TEST"}],
         })
         await self.ns["gdewtf_command"](message)
         self.assertEqual(api.await_count, 1)
         self.assertEqual(api.await_args.args, ("GET", "/mods"))
+        self.ns["bot"].get_chat_member.assert_not_awaited()
         self.assertIn("Совпали в обеих системах: <b>1</b>", self.ns["_gdewtf_safe_answer"].await_args.args[1])
 
     async def test_profile_circuit_does_not_block_a_healthy_moderator_directory(self):

@@ -32,7 +32,7 @@ class ExternalWarnDurationTests(unittest.TestCase):
         body = SOURCE[start:end]
         self.assertIn('"/warn"', body)
         self.assertIn('"expires_in_days": 14', body)
-        self.assertIn('total=4.0', body)
+        self.assertIn('total=7.0', body)
         self.assertNotIn('"GET", "/mod"', body)
         self.assertNotIn("confirmed_by_read_after_timeout", body)
 
