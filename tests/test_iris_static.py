@@ -572,7 +572,7 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         self.assertIn("не возвращает общее число всех участников", self.source)
         self.assertNotIn('for endpoint in ("/stats", "/people", "/users")', self.source)
         self.assertIn("before_mod = resolved_target_profile if isinstance(resolved_target_profile, dict) else {}", self.source)
-        self.assertIn("request_timeout=aiohttp.ClientTimeout(total=8.0, connect=1.0, sock_read=6.5)", self.source)
+        self.assertIn("request_timeout=aiohttp.ClientTimeout(total=4.0, connect=1.0, sock_read=3.0)", self.source)
         self.assertIn("def _gdewtf_extract_city_rows(", self.source)
         self.assertIn('("cities", "items", "results", "locations", "towns")', self.source)
         self.assertIn('city.get("region_name") or city.get("oblast")', self.source)

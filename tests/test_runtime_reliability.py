@@ -14,6 +14,8 @@ class RuntimeReliabilityRegressionTests(unittest.TestCase):
         self.assertIn('circuit = _GDEWTF_CITY_API_CIRCUIT', SOURCE)
         self.assertIn('elif method.upper() == "GET" and normalized_path == "/mod":', SOURCE)
         self.assertIn('circuit = _GDEWTF_PROFILE_API_CIRCUIT', SOURCE)
+        self.assertIn('circuit = _GDEWTF_MODS_API_CIRCUIT', SOURCE)
+        self.assertIn('_GDEWTF_MODS_API_CIRCUIT = _GDEWTFAPICircuitBreaker()', SOURCE)
         self.assertIn('circuit = _GDEWTF_API_CIRCUIT', SOURCE)
         self.assertIn("_GDEWTF_CITY_API_CIRCUIT = _GDEWTFAPICircuitBreaker()", SOURCE)
         self.assertIn("circuit.allow()", SOURCE)
