@@ -183,6 +183,8 @@ _GDEWTF_CITY_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
 _GDEWTF_PROFILE_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
 # Directory timeouts must not open the circuit for unrelated reads/writes.
 _GDEWTF_MODS_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
+# Unresponsive mutations must not cut off healthy GET diagnostics.
+_GDEWTF_WRITE_API_CIRCUIT = _GDEWTFAPICircuitBreaker()
 
 
 def _gdewtf_cache_key(path: str, params: dict[str, Any] | None) -> tuple[str, str]:
@@ -234,7 +236,9 @@ async def _api_request(method: str, path: str, *, params: dict[str, Any] | None 
     }
     global _API_SESSION
     normalized_path = "/" + path.lstrip("/")
-    if normalized_path == "/cities":
+    if method.upper() != "GET":
+        circuit = _GDEWTF_WRITE_API_CIRCUIT
+    elif normalized_path == "/cities":
         circuit = _GDEWTF_CITY_API_CIRCUIT
     elif method.upper() == "GET" and normalized_path == "/mod":
         circuit = _GDEWTF_PROFILE_API_CIRCUIT
@@ -1705,15 +1709,35 @@ async def gdewtf_command(message: Message) -> None:
             return
 
         if action in {"ping", "пинг"}:
-            data = await _api("GET", "/ping")
-            if data.get("ok"):
-                await _gdewtf_safe_answer(message, 
-                    "✅ <b>GDE.WTF API доступен</b>\n"
-                    f"Сервис: {_clean(data.get('service'))} · v{_clean(data.get('v'))}\n"
-                    f"Модераторов: {_clean(data.get('mods'))} · городов: {_clean(data.get('cities'))}"
-                )
-            else:
-                await _gdewtf_safe_answer(message, "⚠️ " + _error_text(data))
+            # Independent, concurrent probes: slow upstream reads must never
+            # hide the fact that Telegram Bot API is healthy (or vice versa).
+            async def ping_gdewtf() -> str:
+                started = time.monotonic()
+                try:
+                    data = await _api(
+                        "GET", "/ping", skip_cache=True,
+                        request_timeout=aiohttp.ClientTimeout(total=2.0, connect=0.8, sock_read=1.5),
+                    )
+                    elapsed = (time.monotonic() - started) * 1000
+                    if data.get("ok"):
+                        return f"✅ GDE.WTF API: {elapsed:.0f} мс"
+                    return f"⚠️ GDE.WTF API: {_clean(data.get('detail') or data.get('error'))} ({elapsed:.0f} мс)"
+                except Exception as exc:
+                    log_gdewtf.warning("GDE.WTF ping probe failed: %s", type(exc).__name__)
+                    return "⚠️ GDE.WTF API: соединение недоступно"
+
+            async def ping_telegram() -> str:
+                started = time.monotonic()
+                try:
+                    await bot.get_me(request_timeout=1.5)
+                    return f"✅ Telegram Bot API: {(time.monotonic() - started) * 1000:.0f} мс"
+                except Exception as exc:
+                    log_gdewtf.warning("Telegram ping probe failed: %s", type(exc).__name__)
+                    return "⚠️ Telegram Bot API: соединение недоступно"
+
+            gde_status, tg_status = await asyncio.gather(ping_gdewtf(), ping_telegram())
+            await _gdewtf_safe_answer(message,
+                "📡 <b>Состояние соединений</b>\n" + gde_status + "\n" + tg_status)
             return
 
         if action in {"профиль", "who", "mod", "варны", "кто", "статус", "права"}:
@@ -1918,11 +1942,11 @@ async def gdewtf_command(message: Message) -> None:
             # request bursts. Only confirmed current members are compared below.
             current: list[dict[str, Any]] = []
             not_current = 0
-            semaphore = asyncio.Semaphore(8)
+            semaphore = asyncio.Semaphore(12)
             async def verify_member(row: dict[str, Any]) -> tuple[dict[str, Any], bool | None]:
                 async with semaphore:
                     try:
-                        member = await bot.get_chat_member(message.chat.id, row["user_id"])
+                        member = await bot.get_chat_member(message.chat.id, row["user_id"], request_timeout=1.5)
                         status = getattr(member, "status", None)
                         return row, status not in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}
                     except TelegramBadRequest as exc:
@@ -1932,7 +1956,18 @@ async def gdewtf_command(message: Message) -> None:
                         return row, None
                     except Exception:
                         return row, None
-            verified = await asyncio.gather(*(verify_member(row) for row in known.values()))
+            # Keep the Telegram update bounded even for a very large historic roster.
+            # Unfinished checks must never be treated as confirmed departures.
+            member_tasks = [asyncio.create_task(verify_member(row)) for row in known.values()]
+            done, pending = await asyncio.wait(member_tasks, timeout=4.0) if member_tasks else (set(), set())
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            verified = [
+                (row, None) if task not in done or task.cancelled() or task.exception() else task.result()
+                for row, task in zip(known.values(), member_tasks)
+            ]
             unknown_membership = 0
             membership_by_id: dict[int, bool | None] = {}
             for row, is_current in verified:
@@ -2007,13 +2042,13 @@ async def gdewtf_command(message: Message) -> None:
             # Reuse the current-member checks already made above; query only
             # panel identities not present in the known-chat candidate set.
             panel_unknown = 0
-            panel_semaphore = asyncio.Semaphore(8)
+            panel_semaphore = asyncio.Semaphore(12)
             async def verify_panel_member(uid: int, mod: dict[str, Any]) -> tuple[int, dict[str, Any], bool | None]:
                 if uid in known:
                     return uid, mod, membership_by_id.get(uid)
                 async with panel_semaphore:
                     try:
-                        member = await bot.get_chat_member(message.chat.id, uid)
+                        member = await bot.get_chat_member(message.chat.id, uid, request_timeout=1.5)
                         status = getattr(member, "status", None)
                         return uid, mod, status not in {ChatMemberStatus.LEFT, ChatMemberStatus.KICKED}
                     except TelegramBadRequest as exc:
@@ -2024,9 +2059,19 @@ async def gdewtf_command(message: Message) -> None:
                     except Exception:
                         return uid, mod, None
 
-            panel_checks = await asyncio.gather(*(
-                verify_panel_member(uid, mod) for uid, mod in panel_ids.items()
-            ))
+            panel_tasks = [
+                asyncio.create_task(verify_panel_member(uid, mod))
+                for uid, mod in panel_ids.items()
+            ]
+            panel_done, panel_pending = await asyncio.wait(panel_tasks, timeout=4.0) if panel_tasks else (set(), set())
+            for task in panel_pending:
+                task.cancel()
+            if panel_pending:
+                await asyncio.gather(*panel_pending, return_exceptions=True)
+            panel_checks = [
+                (uid, mod, None) if task not in panel_done or task.cancelled() or task.exception() else task.result()
+                for (uid, mod), task in zip(panel_ids.items(), panel_tasks)
+            ]
             for uid, mod, is_member in panel_checks:
                 if is_member is False:
                     display = str(mod.get("nick") or mod.get("name") or mod.get("username") or mod.get("pub") or "Без имени")

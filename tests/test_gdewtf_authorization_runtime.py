@@ -28,7 +28,7 @@ def load_integration():
         "_GDEWTF_API_CACHE", "_GDEWTF_API_CACHE_TTL", "_GDEWTF_API_CACHE_LOCK",
         "_GDEWTFAPICircuitBreaker", "_GDEWTF_API_CIRCUIT",
         "_GDEWTF_CITY_API_CIRCUIT", "_GDEWTF_PROFILE_API_CIRCUIT",
-        "_GDEWTF_MODS_API_CIRCUIT",
+        "_GDEWTF_MODS_API_CIRCUIT", "_GDEWTF_WRITE_API_CIRCUIT",
         "_gdewtf_cache_key", "_gdewtf_invalidate_api_cache", "_gdewtf_stale_read",
         "_api_request", "_api", "_GDEWTF_API_INFLIGHT",
         "_GDEWTF_ACCESS_CACHE", "_GDEWTF_ACCESS_CACHE_TTL", "_GDEWTF_AUTH_LOCKS",
@@ -72,6 +72,7 @@ def load_integration():
         "bot": SimpleNamespace(
             get_chat_administrators=AsyncMock(return_value=[]),
             get_chat_member=AsyncMock(return_value=SimpleNamespace(status="member")),
+            get_me=AsyncMock(return_value=SimpleNamespace(id=123)),
         ),
     }
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"), ns)
@@ -240,6 +241,19 @@ class AuthorizationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.await_args.kwargs["request_timeout"].total, 3.0)
         self.assertIn("Сверка не выполнена", self.ns["_gdewtf_safe_answer"].await_args.args[1])
         self.ns["bot"].get_chat_member.assert_not_awaited()
+    async def test_ping_probes_telegram_and_gdewtf_independently(self):
+        message = self.message("ping")
+        self.ns["_api"] = AsyncMock(return_value={
+            "ok": False, "error": "api_unavailable", "detail": "timeout",
+        })
+        await self.ns["gdewtf_command"](message)
+        self.ns["bot"].get_me.assert_awaited_once()
+        self.assertEqual(self.ns["_api"].await_args.args, ("GET", "/ping"))
+        self.assertEqual(self.ns["_api"].await_args.kwargs["request_timeout"].total, 2.0)
+        reply = self.ns["_gdewtf_safe_answer"].await_args.args[1]
+        self.assertIn("GDE.WTF API", reply)
+        self.assertIn("Telegram Bot API", reply)
+
 
 if __name__ == "__main__":
     unittest.main()

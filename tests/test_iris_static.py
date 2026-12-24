@@ -849,10 +849,13 @@ class PearCMStaticRegressionTests(unittest.TestCase):
         end = self.source.index('if action in {"модераторы", "mods"}:', start)
         audit_body = self.source[start:end]
         self.assertIn("panel_ids", audit_body)
-        self.assertIn("bot.get_chat_member(message.chat.id, uid)", audit_body)
+        self.assertIn("bot.get_chat_member(message.chat.id, uid, request_timeout=1.5)", audit_body)
         self.assertIn("ЕСТЬ В МОДЕРСКОМ ЧАТЕ, НО НЕТ В ПАНЕЛИ", audit_body)
         self.assertIn("ЕСТЬ В ПАНЕЛИ, НО НЕТ В МОДЕРСКОМ ЧАТЕ", audit_body)
         self.assertIn("неопределённые", audit_body)
+        self.assertIn("asyncio.wait(member_tasks, timeout=4.0)", audit_body)
+        self.assertIn("asyncio.wait(panel_tasks, timeout=4.0)", audit_body)
+        self.assertIn("task.cancel()", audit_body)
 
     def test_moderator_audit_database_reads_run_in_worker_threads(self):
         start = self.source.index('if action in {"модеры", "сверка"}:')
